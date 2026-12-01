@@ -4,6 +4,7 @@ pub mod analyze;
 pub mod audio;
 pub mod avatar;
 pub mod captions;
+pub mod export;
 pub mod fetch;
 pub mod job;
 pub mod models;
