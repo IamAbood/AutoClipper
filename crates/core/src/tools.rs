@@ -14,6 +14,10 @@ pub enum Tool {
     Ffmpeg,
     Ffprobe,
     TwitchDownloader,
+    /// whisper.cpp's whisper-cli (prebuilt; CUDA build on NVIDIA machines, CPU build otherwise).
+    Whisper,
+    /// JavaScript runtime yt-dlp needs for full YouTube support.
+    Deno,
 }
 
 impl Tool {
@@ -23,20 +27,40 @@ impl Tool {
             Tool::Ffmpeg => "ffmpeg.exe",
             Tool::Ffprobe => "ffprobe.exe",
             Tool::TwitchDownloader => "TwitchDownloaderCLI.exe",
+            Tool::Whisper => "whisper-cli.exe",
+            Tool::Deno => "deno.exe",
         }
     }
 
     pub fn path(self) -> PathBuf {
-        paths::bin_dir().join(self.exe_name())
+        match self {
+            Tool::Whisper => paths::bin_dir().join("whisper").join(self.exe_name()),
+            _ => paths::bin_dir().join(self.exe_name()),
+        }
     }
 }
 
-/// One pinned download. `files` maps a path inside the zip (or "" for a bare exe) to the exe name in bin\.
+/// True when the NVIDIA driver's CUDA library is present.
+pub fn has_nvidia() -> bool {
+    let sys = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or("C:\\Windows".into());
+    sys.join("System32").join("nvcuda.dll").is_file()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum When {
+    Always,
+    Nvidia,
+    NoNvidia,
+}
+
+/// One pinned download. `files` maps a path inside the zip (or "" for a bare exe)
+/// to a file or folder name in bin\.
 struct Pin {
     name: &'static str,
     url: &'static str,
     sha256: &'static str,
     files: &'static [(&'static str, &'static str)],
+    when: When,
 }
 
 const PINS: &[Pin] = &[
@@ -45,6 +69,28 @@ const PINS: &[Pin] = &[
         url: "https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp.exe",
         sha256: "622ed48023cac1daa52a3bf3a6ac38f03514de214b5f0fa069389fd0f6d17e5c",
         files: &[("", "yt-dlp.exe")],
+        when: When::Always,
+    },
+    Pin {
+        name: "deno 2.9.8",
+        url: "https://github.com/denoland/deno/releases/download/v2.9.8/deno-x86_64-pc-windows-msvc.zip",
+        sha256: "cba84b26e0df5ae7f74fc66b86a95b866872a86292ebd84fa1e959927edd93bf",
+        files: &[("deno.exe", "deno.exe")],
+        when: When::Always,
+    },
+    Pin {
+        name: "whisper.cpp b5907 (CUDA)",
+        url: "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-win-cuda-12.4.0-x64.zip",
+        sha256: "34f872ce724ca1ff0a4afca481853e5ee74250f8cb22153e499f953562846039",
+        files: &[("Release", "whisper")],
+        when: When::Nvidia,
+    },
+    Pin {
+        name: "whisper.cpp b5907 (CPU)",
+        url: "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip",
+        sha256: "ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b",
+        files: &[("Release", "whisper")],
+        when: When::NoNvidia,
     },
     Pin {
         name: "ffmpeg 9.1",
@@ -54,14 +100,25 @@ const PINS: &[Pin] = &[
             ("ffmpeg-9.1-essentials_build/bin/ffmpeg.exe", "ffmpeg.exe"),
             ("ffmpeg-9.1-essentials_build/bin/ffprobe.exe", "ffprobe.exe"),
         ],
+        when: When::Always,
     },
     Pin {
         name: "TwitchDownloaderCLI 1.56.5",
         url: "https://github.com/lay295/TwitchDownloader/releases/download/1.56.5/TwitchDownloaderCLI-1.56.5-Windows-x64.zip",
         sha256: "8b1b0695f2b1b6bf0d2535fab4b84032951cded8cf4078dfdf4d58e391c813a0",
         files: &[("TwitchDownloaderCLI.exe", "TwitchDownloaderCLI.exe")],
+        when: When::Always,
     },
 ];
+
+fn needed_pins() -> impl Iterator<Item = &'static Pin> {
+    let nv = has_nvidia();
+    PINS.iter().filter(move |p| match p.when {
+        When::Always => true,
+        When::Nvidia => nv,
+        When::NoNvidia => !nv,
+    })
+}
 
 /// A stamp file per pin records which archive hash is installed, so a changed pin re-downloads.
 fn stamp_path(pin: &Pin) -> PathBuf {
@@ -71,18 +128,18 @@ fn stamp_path(pin: &Pin) -> PathBuf {
 fn is_installed(pin: &Pin) -> bool {
     let bin = paths::bin_dir();
     std::fs::read_to_string(stamp_path(pin)).is_ok_and(|s| s.trim() == pin.sha256)
-        && pin.files.iter().all(|(_, exe)| bin.join(exe).is_file())
+        && pin.files.iter().all(|(_, exe)| bin.join(exe).exists())
 }
 
 pub fn all_installed() -> bool {
-    PINS.iter().all(is_installed)
+    needed_pins().all(is_installed)
 }
 
 /// Download, verify and install any missing/outdated tools into %APPDATA%\Clipper\bin.
 pub async fn ensure_tools(cancel: &Cancel, on: Progress<'_>) -> Result<()> {
     let bin = paths::bin_dir();
     tokio::fs::create_dir_all(&bin).await?;
-    for pin in PINS.iter().filter(|p| !is_installed(p)) {
+    for pin in needed_pins().filter(|p| !is_installed(p)) {
         let label = format!("Downloading {}", pin.name);
         let is_zip = pin.url.ends_with(".zip");
         let dl = bin.join(if is_zip { "_download.zip" } else { pin.files[0].1 });
@@ -94,7 +151,11 @@ pub async fn ensure_tools(cancel: &Cancel, on: Progress<'_>) -> Result<()> {
             tokio::fs::create_dir_all(&tmp).await?;
             extract_zip(&dl, &tmp).await?;
             for (inner, exe) in pin.files {
-                tokio::fs::rename(tmp.join(inner), bin.join(exe))
+                let target = bin.join(exe);
+                if target.is_dir() {
+                    tokio::fs::remove_dir_all(&target).await?;
+                }
+                tokio::fs::rename(tmp.join(inner), &target)
                     .await
                     .with_context(|| format!("installing {exe} from {}", pin.name))?;
             }
@@ -222,6 +283,27 @@ where
         return Err(ToolError { tool: tool.exe_name().into(), status: status.to_string(), stderr }.into());
     }
     Ok(stdout)
+}
+
+/// Run ffmpeg with machine-readable progress. `duration` (seconds of output) scales the fraction.
+pub async fn ffmpeg<I, S>(args: I, duration: f64, label: &str, cancel: &Cancel, on: Progress<'_>) -> Result<()>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut all: Vec<std::ffi::OsString> =
+        ["-hide_banner", "-nostats", "-loglevel", "error", "-progress", "pipe:1", "-y"].map(Into::into).into();
+    all.extend(args.into_iter().map(|a| a.as_ref().to_owned()));
+    run(Tool::Ffmpeg, all, None, cancel, |stream, line| {
+        if stream == Stream::Stdout {
+            if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.parse::<f64>().ok()) {
+                let frac = if duration > 0.0 { (us / 1e6 / duration).clamp(0.0, 1.0) } else { f64::NAN };
+                on(label, frac);
+            }
+        }
+    })
+    .await?;
+    Ok(())
 }
 
 fn keep_tail(s: &mut String, keep: usize) {

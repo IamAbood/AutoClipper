@@ -5,6 +5,7 @@ use crate::{check_cancel, paths, Cancel, Progress};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,13 +37,29 @@ impl Job {
 
     pub fn load(id: &str) -> Result<Job> {
         let path = paths::jobs_dir().join(id).join("job.json");
-        let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        let text = std::fs::read_to_string(&path).with_context(|| format!("reading job {id} ({})", path.display()))?;
         Ok(serde_json::from_str(&text)?)
     }
 
     pub fn save(&self) -> Result<()> {
         std::fs::write(self.dir().join("job.json"), serde_json::to_string_pretty(self)?)?;
         Ok(())
+    }
+
+    pub fn video_path(&self) -> Result<PathBuf> {
+        Ok(self.dir().join(self.video.as_deref().context("job has no downloaded video")?))
+    }
+
+    /// All jobs, newest first.
+    pub fn list() -> Vec<Job> {
+        let mut jobs: Vec<Job> = std::fs::read_dir(paths::jobs_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| Job::load(&e.file_name().to_string_lossy()).ok())
+            .collect();
+        jobs.sort_by(|a, b| b.id.cmp(&a.id));
+        jobs
     }
 }
 
@@ -55,17 +72,20 @@ pub fn validate_url(url: &str) -> Result<reqwest::Url> {
     Ok(parsed)
 }
 
+/// Run yt-dlp with the shared flags (bundled deno + ffmpeg, no warnings).
+async fn ytdlp(args: &[&OsStr], cancel: &Cancel, on_line: impl FnMut(Stream, &str)) -> Result<String> {
+    let mut js: OsString = "deno:".into();
+    js.push(Tool::Deno.path());
+    let bin = paths::bin_dir();
+    let base: [&OsStr; 5] =
+        ["--js-runtimes".as_ref(), &js, "--ffmpeg-location".as_ref(), bin.as_os_str(), "--no-warnings".as_ref()];
+    tools::run(Tool::YtDlp, base.iter().chain(args), None, cancel, on_line).await
+}
+
 /// Fetch metadata only (title, duration, ...). Returns the raw yt-dlp info JSON.
 pub async fn probe(url: &str, cancel: &Cancel) -> Result<Value> {
     let url = validate_url(url)?;
-    let out = tools::run(
-        Tool::YtDlp,
-        ["-J", "--no-playlist", "--no-warnings", url.as_str()],
-        None,
-        cancel,
-        |_, _| {},
-    )
-    .await?;
+    let out = ytdlp(&["-J".as_ref(), "--no-playlist".as_ref(), url.as_str().as_ref()], cancel, |_, _| {}).await?;
     serde_json::from_str(&out).context("yt-dlp returned invalid JSON")
 }
 
@@ -124,23 +144,19 @@ pub async fn download(url: &str, info: Value, cancel: &Cancel, on: Progress<'_>)
 }
 
 async fn download_video(dir: &Path, cancel: &Cancel, on: Progress<'_>) -> Result<String> {
-    let bin = paths::bin_dir();
-    let out = tools::run(
-        Tool::YtDlp,
-        [
+    let info = dir.join("info.json");
+    let out = ytdlp(
+        &[
             "--load-info-json".as_ref(),
-            dir.join("info.json").as_os_str(),
+            info.as_os_str(),
             "-f".as_ref(),
             "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b".as_ref(),
             "--merge-output-format".as_ref(),
             "mp4".as_ref(),
-            "--ffmpeg-location".as_ref(),
-            bin.as_os_str(),
             "-P".as_ref(),
             dir.as_os_str(),
             "-o".as_ref(),
             "video.%(ext)s".as_ref(),
-            "--no-warnings".as_ref(),
             "--newline".as_ref(),
             "--progress".as_ref(),
             "--progress-template".as_ref(),
@@ -148,7 +164,6 @@ async fn download_video(dir: &Path, cancel: &Cancel, on: Progress<'_>) -> Result
             "--print".as_ref(),
             "after_move:FILE %(filepath)s".as_ref(),
         ],
-        None,
         cancel,
         |stream, line| {
             if let Some(pct) = line.strip_prefix("PROGRESS ") {
@@ -172,11 +187,11 @@ async fn download_video(dir: &Path, cancel: &Cancel, on: Progress<'_>) -> Result
 async fn download_chat(job: &Job, info: &Value, cancel: &Cancel) -> Result<Option<Chat>> {
     let dir = job.dir();
     if info["subtitles"]["live_chat"].is_array() {
-        tools::run(
-            Tool::YtDlp,
-            [
+        let info_path = dir.join("info.json");
+        ytdlp(
+            &[
                 "--load-info-json".as_ref(),
-                dir.join("info.json").as_os_str(),
+                info_path.as_os_str(),
                 "--skip-download".as_ref(),
                 "--write-subs".as_ref(),
                 "--sub-langs".as_ref(),
@@ -185,9 +200,7 @@ async fn download_chat(job: &Job, info: &Value, cancel: &Cancel) -> Result<Optio
                 dir.as_os_str(),
                 "-o".as_ref(),
                 "chat".as_ref(),
-                "--no-warnings".as_ref(),
             ],
-            None,
             cancel,
             |_, _| {},
         )
@@ -205,7 +218,7 @@ async fn download_chat(job: &Job, info: &Value, cancel: &Cancel) -> Result<Optio
             [
                 "chatdownload".as_ref(),
                 "--id".as_ref(),
-                job.url.as_ref(),
+                OsStr::new(&job.url),
                 "-o".as_ref(),
                 dir.join(file).as_os_str(),
                 "--collision".as_ref(),

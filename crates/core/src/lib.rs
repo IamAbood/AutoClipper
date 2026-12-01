@@ -1,10 +1,12 @@
 //! Clipper pipeline library. No UI code lives here.
 
+pub mod audio;
 pub mod fetch;
 pub mod job;
 pub mod models;
 pub mod paths;
 pub mod tools;
+pub mod transcribe;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;

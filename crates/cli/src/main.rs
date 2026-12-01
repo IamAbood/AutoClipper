@@ -1,14 +1,17 @@
 //! Thin CLI over clipper-core for testing each pipeline stage.
 
 use anyhow::{bail, Result};
-use clipper_core::{job, models, tools, Cancel};
+use clipper_core::job::Job;
+use clipper_core::{job, models, tools, transcribe, Cancel};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 const USAGE: &str = "usage:
-  clipper setup [--model NAME]   download tools (and a Whisper model)
-  clipper download <url>         download a video + chat + heatmap into a new job
+  clipper setup [--model NAME]                    download tools (and a Whisper model)
+  clipper download <url>                          download video + chat + heatmap into a new job
+  clipper jobs                                    list jobs
+  clipper transcribe <job> [--model M] [--lang auto|en|ar]
 
 Data folder: %CLIPPER_HOME% if set, else %APPDATA%\\Clipper";
 
@@ -40,13 +43,40 @@ async fn main() {
     }
 }
 
+/// Positional args plus `--flag value` pairs.
+struct Args {
+    pos: Vec<String>,
+    flags: Vec<(String, String)>,
+}
+
+impl Args {
+    fn parse() -> Args {
+        let mut pos = Vec::new();
+        let mut flags = Vec::new();
+        let mut it = std::env::args().skip(1);
+        while let Some(a) = it.next() {
+            if let Some(name) = a.strip_prefix("--") {
+                flags.push((name.to_string(), it.next().unwrap_or_default()));
+            } else {
+                pos.push(a);
+            }
+        }
+        Args { pos, flags }
+    }
+
+    fn flag(&self, name: &str) -> Option<&str> {
+        self.flags.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+    }
+}
+
 async fn run(cancel: &Cancel) -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["setup", rest @ ..] => {
+    let a = Args::parse();
+    let pos: Vec<&str> = a.pos.iter().map(String::as_str).collect();
+    match pos.as_slice() {
+        ["setup"] => {
             tools::ensure_tools(cancel, &progress).await?;
             println!("\ntools ready in {}", clipper_core::paths::bin_dir().display());
-            if let ["--model", name] = rest {
+            if let Some(name) = a.flag("model") {
                 let path = models::ensure_model(name, cancel, &progress).await?;
                 println!("\nmodel ready: {}", path.display());
             }
@@ -63,6 +93,23 @@ async fn run(cancel: &Cancel) -> Result<()> {
             println!("video:    {}", j.video.as_deref().unwrap_or("-"));
             println!("chat:     {}", j.chat.as_ref().map_or("none", |c| c.format.as_str()));
             println!("heatmap:  {}", if j.heatmap.is_some() { "yes" } else { "none" });
+        }
+        ["jobs"] => {
+            for j in Job::list() {
+                println!("{}  {:>6.0}s  {}", j.id, j.duration, j.title);
+            }
+        }
+        ["transcribe", id] => {
+            let j = Job::load(id)?;
+            let model = a.flag("model").unwrap_or(models::DEFAULT_MODEL);
+            let lang = a.flag("lang").unwrap_or("auto");
+            tools::ensure_tools(cancel, &progress).await?;
+            let t = transcribe::transcribe(&j, model, lang, cancel, &progress).await?;
+            let words = t.words().count();
+            println!("\n{} sentences, {words} words -> {}", t.segments.len(), j.dir().join("transcript.json").display());
+            for s in t.segments.iter().take(5) {
+                println!("  [{:7.2}-{:7.2}] {}", s.start, s.end, s.text);
+            }
         }
         _ => bail!("{USAGE}"),
     }
