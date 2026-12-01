@@ -139,6 +139,15 @@
       <h3>Speech recognition</h3>
       <label><input type="checkbox" bind:checked={s.transcribe} /> Turn speech into text (captions, keyword scoring)</label>
       <label><input type="checkbox" bind:checked={s.gpu} /> Use the NVIDIA graphics card (faster; off = processor only, keeps the GPU free)</label>
+      <label><input type="checkbox" bind:checked={s.youtube_captions} /> Use YouTube's own captions when the video has them (no work for your PC)</label>
+      <label><input type="checkbox" bind:checked={s.gentle} /> Gentle mode: low priority, fewer CPU cores (slower, PC stays usable)</label>
+      <label>What to transcribe
+        <select bind:value={s.transcribe_scope}>
+          <option value="all">The whole video</option>
+          <option value="picks">Only around the picks (much less work)</option>
+        </select>
+      </label>
+      {#if s.transcribe_scope === 'picks'}<p class="small muted">Transcript search and clips you make yourself only have text near the picks.</p>{/if}
       <p class="small muted">Without the graphics card a smaller model (small or base) keeps long streams reasonable.</p>
       <label>Whisper model
         <select bind:value={s.whisper_model}>

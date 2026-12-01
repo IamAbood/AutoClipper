@@ -31,6 +31,12 @@ pub struct Settings {
     pub transcribe: bool,
     /// Use the NVIDIA GPU for speech recognition and video encoding. Off = CPU only.
     pub gpu: bool,
+    /// Use YouTube's own auto-captions when a video has them (no speech recognition needed).
+    pub youtube_captions: bool,
+    /// Run tools at low priority and speech recognition on fewer CPU cores. Slower, but the PC stays usable.
+    pub gentle: bool,
+    /// "all" = transcribe the whole video, "picks" = only around the rough picks.
+    pub transcribe_scope: String,
     /// "auto", "en" or "ar".
     pub language: String,
 
@@ -152,6 +158,9 @@ impl Default for Settings {
             whisper_model: crate::models::DEFAULT_MODEL.into(),
             transcribe: true,
             gpu: true,
+            youtube_captions: true,
+            gentle: false,
+            transcribe_scope: "all".into(),
             language: "auto".into(),
             caption: CaptionStyle::default(),
             avatar: AvatarSettings::default(),

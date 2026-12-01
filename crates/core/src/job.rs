@@ -73,7 +73,7 @@ pub fn validate_url(url: &str) -> Result<reqwest::Url> {
 }
 
 /// Run yt-dlp with the shared flags (bundled deno + ffmpeg, no warnings).
-async fn ytdlp(args: &[&OsStr], cancel: &Cancel, on_line: impl FnMut(Stream, &str)) -> Result<String> {
+pub(crate) async fn ytdlp(args: &[&OsStr], cancel: &Cancel, on_line: impl FnMut(Stream, &str)) -> Result<String> {
     let mut js: OsString = "deno:".into();
     js.push(Tool::Deno.path());
     let bin = paths::bin_dir();

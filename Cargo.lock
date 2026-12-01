@@ -356,7 +356,7 @@ dependencies = [
 
 [[package]]
 name = "clipper-app"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "anyhow",
  "clipper-core",
@@ -373,7 +373,7 @@ dependencies = [
 
 [[package]]
 name = "clipper-cli"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "anyhow",
  "clipper-core",
@@ -383,7 +383,7 @@ dependencies = [
 
 [[package]]
 name = "clipper-core"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "anyhow",
  "image",

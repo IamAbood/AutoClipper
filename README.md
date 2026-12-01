@@ -24,7 +24,13 @@ machine-learning part is Whisper, which turns speech into text on your own PC.
 1. **Choose a data folder.** Clipper suggests one on a non-system drive. Tools, the speech model
    and downloaded videos all go there. Only a tiny `settings.toml` stays in AppData.
 2. Optional: in **Settings → Speech recognition**, pick a smaller model (`small` or `base`) if your
-   PC is slow or has no NVIDIA GPU. Smaller = faster but less accurate.
+   PC is slow or has no NVIDIA GPU. Smaller = faster but less accurate. Other ways to go easy on a
+   slow PC, all in the same section:
+   - **Use YouTube's own captions** (on by default): YouTube videos with auto-captions skip speech
+     recognition entirely and are transcribed in seconds.
+   - **Gentle mode**: tools run at low priority and speech recognition uses fewer CPU cores.
+   - **What to transcribe → Only around the picks**: transcribes about a minute around each rough
+     pick instead of the whole video (transcript search only finds text near the picks).
 3. Click **Download and set up**: about **2.5 GB** with an NVIDIA GPU, **1.8 GB** without.
 
 ### 3. Make clips

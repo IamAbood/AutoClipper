@@ -206,7 +206,9 @@ fn last_line(s: &str) -> &str {
 
 fn no_window(mut cmd: tokio::process::Command) -> tokio::process::Command {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+    let gentle = crate::settings::Settings::load().gentle;
+    cmd.creation_flags(CREATE_NO_WINDOW | if gentle { BELOW_NORMAL_PRIORITY_CLASS } else { 0 });
     cmd
 }
 
