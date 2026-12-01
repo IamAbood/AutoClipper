@@ -257,6 +257,10 @@ async fn process(job: &Job, count: usize, language: &str, cancel: &Cancel, on: &
     let s = Settings::load();
     tools::ensure_tools(cancel, on).await?;
     // Quick first look from loudness/chat/heatmap while speech recognition runs.
+    if !s.transcribe {
+        analyze::analyze(job, &s, count, cancel, on).await?;
+        return Ok(());
+    }
     if !job.dir().join("transcript.json").is_file() {
         on("Finding rough picks", f64::NAN);
         analyze::analyze(job, &s, count, cancel, on).await?;

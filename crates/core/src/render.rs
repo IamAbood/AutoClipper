@@ -333,7 +333,7 @@ pub async fn has_nvenc(cancel: &Cancel) -> bool {
 }
 
 pub(crate) async fn video_codec_args(q: Quality, cancel: &Cancel) -> Vec<&'static str> {
-    let nv = has_nvenc(cancel).await;
+    let nv = Settings::load().gpu && has_nvenc(cancel).await;
     let mut v = match (nv, q) {
         (true, Quality::Full) => vec!["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "20", "-b:v", "0"],
         (true, Quality::Proxy) => vec!["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "28", "-b:v", "0"],

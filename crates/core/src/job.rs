@@ -179,26 +179,21 @@ pub async fn import_local(path: &Path, cancel: &Cancel, on: Progress<'_>) -> Res
 }
 
 /// Newest videos on a channel / VOD page: (id, url), newest first, at most 5 per tab.
-/// YouTube channel roots list their tabs (Videos, Live), so up to 3 tabs are read.
+/// YouTube channel roots come back as tabs (Videos, Live, Shorts) with their videos nested;
+/// Shorts are skipped as too short to clip.
 pub async fn latest_videos(url: &str, cancel: &Cancel) -> Result<Vec<(String, String)>> {
-    async fn list(url: &str, cancel: &Cancel) -> Result<Vec<Value>> {
-        let out = ytdlp(&["--flat-playlist".as_ref(), "-J".as_ref(), "--playlist-end".as_ref(), "5".as_ref(), url.as_ref()], cancel, |_, _| {}).await?;
-        let v: Value = serde_json::from_str(&out).context("yt-dlp returned invalid JSON")?;
-        Ok(v["entries"].as_array().cloned().unwrap_or_default())
-    }
     let url = validate_url(url)?.to_string();
-    let mut out = Vec::new();
-    let entries = list(&url, cancel).await?;
-    let tabs: Vec<String> = entries.iter().filter(|e| e["ie_key"] == "YoutubeTab").filter_map(|e| e["url"].as_str().map(String::from)).collect();
-    let entries = if tabs.is_empty() {
-        entries
-    } else {
-        let mut all = Vec::new();
-        for t in tabs.iter().take(3) {
-            all.extend(list(t, cancel).await.unwrap_or_default());
+    let out = ytdlp(&["--flat-playlist".as_ref(), "-J".as_ref(), "--playlist-end".as_ref(), "5".as_ref(), url.as_ref()], cancel, |_, _| {}).await?;
+    let v: Value = serde_json::from_str(&out).context("yt-dlp returned invalid JSON")?;
+    let mut entries = Vec::new();
+    for e in v["entries"].as_array().into_iter().flatten() {
+        match e["entries"].as_array() {
+            Some(nested) if !e["webpage_url"].as_str().unwrap_or("").ends_with("/shorts") => entries.extend(nested.iter().take(5).cloned()),
+            Some(_) => {}
+            None => entries.push(e.clone()),
         }
-        all
-    };
+    }
+    let mut out = Vec::new();
     for e in entries {
         let id = e["id"].as_str().unwrap_or_default().to_string();
         let link = e["url"].as_str().or(e["webpage_url"].as_str()).unwrap_or_default().to_string();

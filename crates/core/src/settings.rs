@@ -27,6 +27,10 @@ pub struct Settings {
     /// "16:9" or "9:16".
     pub aspect: String,
     pub whisper_model: String,
+    /// Speech recognition on/off. Off = no captions or transcript keywords, but no heavy work either.
+    pub transcribe: bool,
+    /// Use the NVIDIA GPU for speech recognition and video encoding. Off = CPU only.
+    pub gpu: bool,
     /// "auto", "en" or "ar".
     pub language: String,
 
@@ -146,6 +150,8 @@ impl Default for Settings {
             pre_roll: 3.0,
             aspect: "9:16".into(),
             whisper_model: crate::models::DEFAULT_MODEL.into(),
+            transcribe: true,
+            gpu: true,
             language: "auto".into(),
             caption: CaptionStyle::default(),
             avatar: AvatarSettings::default(),

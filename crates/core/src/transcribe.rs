@@ -62,7 +62,7 @@ pub async fn transcribe(job: &Job, model: &str, language: &str, cancel: &Cancel,
     std::fs::create_dir_all(job.dir().join(&chunk_dir_rel))?;
 
     let n = (total / CHUNK_SECS).ceil().max(1.0) as usize;
-    let mut use_gpu = tools::has_nvidia();
+    let mut use_gpu = tools::has_nvidia() && crate::settings::Settings::load().gpu;
     let mut words = Vec::new();
     for i in 0..n {
         check_cancel(cancel)?;

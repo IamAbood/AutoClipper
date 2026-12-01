@@ -210,7 +210,7 @@ pub async fn analyze(job: &Job, settings: &Settings, count: usize, cancel: &Canc
         signals_used: sig.named().iter().filter(|(_, s)| s.is_some()).map(|(n, _)| n.to_string()).collect(),
         missing: sig.missing.clone(),
         candidates,
-        preliminary: transcript.is_none(),
+        preliminary: transcript.is_none() && settings.transcribe,
     };
     let dir = job.dir();
     std::fs::write(

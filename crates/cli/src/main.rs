@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 const USAGE: &str = "usage:
   clipper setup [--model NAME]                    download tools (and a Whisper model)
-  clipper download <url>                          download video + chat + heatmap into a new job
+  clipper download <url | video file>             new job from a link (video + chat + heatmap) or a local file
+  clipper latest <channel url>                    newest videos (what channel watching sees)
   clipper jobs                                    list jobs
   clipper transcribe <job> [--model M] [--lang auto|en|ar]
   clipper analyze <job> [--count N]               score moments -> candidates.json
@@ -89,11 +90,16 @@ async fn run(cancel: &Cancel) -> Result<()> {
         }
         ["download", url] => {
             tools::ensure_tools(cancel, &progress).await?;
-            progress("Fetching video info", f64::NAN);
-            let info = job::probe(url, cancel).await?;
-            println!("\rTitle:    {}", job::title_of(&info));
-            println!("Duration: {:.0}s", job::duration_of(&info));
-            let j = job::download(url, info, cancel, &progress).await?;
+            let file = std::path::Path::new(url);
+            let j = if file.is_file() {
+                job::import_local(file, cancel, &progress).await?
+            } else {
+                progress("Fetching video info", f64::NAN);
+                let info = job::probe(url, cancel).await?;
+                println!("\rTitle:    {}", job::title_of(&info));
+                println!("Duration: {:.0}s", job::duration_of(&info));
+                job::download(url, info, cancel, &progress).await?
+            };
             println!("\njob:      {}", j.id);
             println!("folder:   {}", j.dir().display());
             println!("video:    {}", j.video.as_deref().unwrap_or("-"));
@@ -181,6 +187,12 @@ async fn run(cancel: &Cancel) -> Result<()> {
             export::compilation(&j, &edits, &s, std::path::Path::new(out), cancel, &progress).await?;
             println!("
 -> {out}");
+        }
+        ["latest", url] => {
+            tools::ensure_tools(cancel, &progress).await?;
+            for (id, link) in job::latest_videos(url, cancel).await? {
+                println!("{id}  {link}");
+            }
         }
         ["caption-test", out] => {
             tools::ensure_tools(cancel, &progress).await?;

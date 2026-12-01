@@ -137,6 +137,9 @@
 
     <section class="panel col">
       <h3>Speech recognition</h3>
+      <label><input type="checkbox" bind:checked={s.transcribe} /> Turn speech into text (captions, keyword scoring)</label>
+      <label><input type="checkbox" bind:checked={s.gpu} /> Use the NVIDIA graphics card (faster; off = processor only, keeps the GPU free)</label>
+      <p class="small muted">Without the graphics card a smaller model (small or base) keeps long streams reasonable.</p>
       <label>Whisper model
         <select bind:value={s.whisper_model}>
           {#each models as m}<option value={m.name}>{m.name} ({m.mb} MB)</option>{/each}
