@@ -95,7 +95,7 @@ fn weight(s: &Settings, name: &str) -> f64 {
     *weight_mut(&mut s.weights.clone(), name)
 }
 
-fn weight_mut<'a>(w: &'a mut Weights, name: &str) -> &'a mut f64 {
+pub fn weight_mut<'a>(w: &'a mut Weights, name: &str) -> &'a mut f64 {
     match name {
         "loudness" => &mut w.loudness,
         "chat" => &mut w.chat,

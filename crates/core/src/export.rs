@@ -395,6 +395,7 @@ mod tests {
             music_volume: 0.25,
             split_top: 0.4,
             shots: Vec::new(),
+            cut_silence: false,
         };
         let x = fcp7_xml("t & co", &e, Path::new(r"D:\a b\video.mp4"), (1920, 1080), 60.0, (1080, 1920), Some(Path::new(r"D:\o\avatar_overlay.mov")));
         assert!(x.contains("<in>600</in><out>1500</out>"));

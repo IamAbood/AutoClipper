@@ -44,6 +44,16 @@ pub struct Settings {
     pub avatar: AvatarSettings,
     /// Channels checked for new videos while the app is open.
     pub watch: Vec<Watch>,
+    /// Saved editing styles (layout, captions, character, music…).
+    pub presets: Vec<Preset>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct Preset {
+    pub name: String,
+    /// The style fields of a clip edit, as JSON (the editor decides which fields).
+    pub style: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -165,6 +175,7 @@ impl Default for Settings {
             caption: CaptionStyle::default(),
             avatar: AvatarSettings::default(),
             watch: Vec::new(),
+            presets: Vec::new(),
         }
     }
 }

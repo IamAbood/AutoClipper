@@ -7,6 +7,7 @@ pub mod captions;
 pub mod export;
 pub mod fetch;
 pub mod follow;
+pub mod ideas;
 pub mod job;
 pub mod models;
 pub mod paths;

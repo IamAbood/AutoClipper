@@ -114,6 +114,7 @@
   let bulk = $state('');
   let showBulk = $state(false);
   let running = false;
+  let whenDone = $state(''); // '', 'sleep' or 'shutdown'
 
   function enqueue(srcs: string[], openWhenDone = false) {
     for (const s of srcs.map((x) => x.trim()).filter(Boolean)) {
@@ -144,6 +145,11 @@
       await refresh();
     }
     running = false;
+    if (whenDone && queue.some((q) => q.status === 'done')) {
+      const a = whenDone;
+      whenDone = '';
+      call('power_action', { action: a }).catch((e) => alert(toError(e).message));
+    }
   }
 
   function start() {
@@ -153,7 +159,7 @@
   }
 
   async function openFile() {
-    const f = await open({ multiple: true, filters: [{ name: 'Video', extensions: ['mp4', 'mkv', 'mov', 'webm', 'flv', 'avi', 'ts', 'm4v'] }] });
+    const f = await open({ multiple: true, filters: [{ name: 'Video or audio', extensions: ['mp4', 'mkv', 'mov', 'webm', 'flv', 'avi', 'ts', 'm4v', 'mp3', 'wav', 'm4a', 'aac', 'ogg', 'opus', 'flac', 'wma'] }] });
     if (f) enqueue(Array.isArray(f) ? f : [f as string]);
   }
 
@@ -280,7 +286,7 @@
         <input class="grow" placeholder="Paste a YouTube, Twitch, Kick… link" bind:value={url}
           onkeydown={(e) => e.key === 'Enter' && url.trim() && !busy && check()} disabled={busy} />
         <button onclick={check} disabled={!url.trim() || busy}>Check link</button>
-        <button onclick={openFile} title="A recording on this PC, e.g. from OBS">Open video file…</button>
+        <button onclick={openFile} title="A recording on this PC (e.g. from OBS), or a podcast / audio file">Open video or audio file…</button>
       </div>
       <div class="row small">
         <button class="link" onclick={() => (showBulk = !showBulk)}>{showBulk ? 'Hide' : 'Add several links at once'}</button>
@@ -321,6 +327,9 @@
         <div class="row">
           <h2 class="grow" style="margin:0">Queue</h2>
           <span class="small muted">Clips: {count} · language: {language}</span>
+          <label class="small">When done
+            <select bind:value={whenDone}><option value="">Do nothing</option><option value="sleep">Sleep the PC</option><option value="shutdown">Shut down the PC</option></select>
+          </label>
           <button onclick={() => (queue = queue.filter((q) => q.status === 'waiting' || q.status === 'running'))}>Clear finished</button>
         </div>
         {#each queue as q, i}

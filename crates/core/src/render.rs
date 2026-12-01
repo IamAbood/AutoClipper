@@ -42,7 +42,8 @@ pub struct ClipEdit {
     pub text_overrides: BTreeMap<String, String>,
     pub caption: CaptionStyle,
     pub avatar: AvatarPlacement,
-    /// "single" or "split" (9:16 with a facecam box on top, gameplay below).
+    /// "single", "split" (9:16 with a facecam box on top, gameplay below) or "blur"
+    /// (whole picture in a 9:16 frame over a blurred copy of itself).
     #[serde(default = "single")]
     pub layout: String,
     /// Facecam area in the source for "split", as fractions of the source size.
@@ -68,6 +69,9 @@ pub struct ClipEdit {
     /// Split layout: who's on screen from each mark on (sorted by time; none = both throughout).
     #[serde(default)]
     pub shots: Vec<Shot>,
+    /// Cut pauses out of the clip when rendering.
+    #[serde(default)]
+    pub cut_silence: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -141,6 +145,7 @@ impl ClipEdit {
             music_volume: music_volume(),
             split_top: SPLIT_TOP,
             shots: Vec::new(),
+            cut_silence: false,
         })
     }
 
@@ -327,6 +332,18 @@ pub fn frame_filter(src: (u32, u32), edit: &ClipEdit, q: Quality) -> (u32, u32, 
             ),
         );
     }
+    if edit.layout == "blur" {
+        let (ow, oh) = (even(1080.0 * half), even(1920.0 * half));
+        // Blur a small copy (cheap), then scale it up behind the full picture.
+        return (
+            ow,
+            oh,
+            format!(
+                "split[bg][fg];[bg]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=10:2,scale={ow}:{oh}[bgb];\
+                 [fg]scale={ow}:{oh}:force_original_aspect_ratio=decrease[fgs];[bgb][fgs]overlay=(W-w)/2:(H-h)/2"
+            ),
+        );
+    }
     let (ow, oh, plain) = geometry(src, &edit.aspect, edit.crop_x, q);
     if edit.aspect != "9:16" || edit.follow.len() < 2 {
         return (ow, oh, plain);
@@ -361,6 +378,41 @@ pub fn punches(env: &[f32], start: f64, end: f64) -> Vec<f64> {
         }
     }
     out.sort_by(f64::total_cmp);
+    out
+}
+
+/// Clip-relative pauses worth cutting: stretches ≥ 0.6 s well below the clip's speaking level,
+/// minus 0.15 s at each side so words aren't clipped. Empty when there's no clear quiet/loud contrast.
+pub fn silent_gaps(env: &[f32], start: f64, end: f64) -> Vec<(f64, f64)> {
+    let r = audio::ENV_RATE as f64;
+    let a = (start.max(0.0) * r) as usize;
+    let b = ((end * r) as usize).min(env.len());
+    if b <= a + audio::ENV_RATE {
+        return Vec::new();
+    }
+    let lv = &env[a..b];
+    let mut sorted = lv.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    let (floor, loud) = (sorted[sorted.len() / 10], sorted[sorted.len() * 9 / 10]);
+    if loud - floor < 15.0 {
+        return Vec::new();
+    }
+    let thr = floor + (loud - floor) * 0.25;
+    let mut out = Vec::new();
+    let mut run: Option<usize> = None;
+    for i in 0..=lv.len() {
+        let quiet = i < lv.len() && lv[i] < thr;
+        match (quiet, run) {
+            (true, None) => run = Some(i),
+            (false, Some(s)) => {
+                if (i - s) as f64 / r >= 0.6 {
+                    out.push((s as f64 / r + 0.15, i as f64 / r - 0.15));
+                }
+                run = None;
+            }
+            _ => {}
+        }
+    }
     out
 }
 
@@ -486,7 +538,7 @@ pub async fn render(
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    if edit.zoom_punch || (burn.avatar && edit.avatar.enabled) {
+    if edit.zoom_punch || edit.cut_silence || (burn.avatar && edit.avatar.enabled) {
         audio::ensure_audio(job, cancel, on).await?;
     }
     if edit.zoom_punch {
@@ -533,6 +585,16 @@ pub async fn render(
             edit.music_volume.clamp(0.0, 2.0)
         );
         audio_map = "[aout]".into();
+    }
+    // Pauses are cut last, so captions, zoom and the character stay in sync with what's kept.
+    // ponytail: SRT/XML exports keep the uncut timeline; remap word times there if people need it.
+    let gaps = if edit.cut_silence { silent_gaps(&audio::ensure_envelope(job)?, edit.start, edit.end) } else { Vec::new() };
+    if !gaps.is_empty() {
+        let keep = format!("not({})", gaps.iter().map(|(a, b)| format!("between(t,{a:.3},{b:.3})")).collect::<Vec<_>>().join("+"));
+        let a_in = if audio_map == "[aout]" { "[aout]" } else { "[0:a]" };
+        graph += &format!(";[{last}]select='{keep}',setpts=N/FRAME_RATE/TB[vcut];{a_in}aselect='{keep}',asetpts=N/SR/TB[acut]");
+        last = "vcut".into();
+        audio_map = "[acut]".into();
     }
     args.extend(["-filter_complex".into(), graph, "-map".into(), format!("[{last}]"), "-map".into(), audio_map]);
     args.extend(video_codec_args(q, cancel).await.into_iter().map(String::from));
@@ -621,6 +683,7 @@ mod tests {
             music_volume: 0.25,
             split_top: SPLIT_TOP,
             shots: Vec::new(),
+            cut_silence: false,
         };
         e.text_overrides.insert("10200".into(), "the".into());
         e.text_overrides.insert("10600".into(), "".into());
@@ -658,6 +721,12 @@ mod tests {
         env[2000..2030].fill(-8.0); // hit at 20 s
         assert_eq!(punches(&env, 0.0, 30.0), vec![5.0, 20.0]);
         assert_eq!(punches(&env, 10.0, 30.0), vec![10.0]);
+        // Silence: 1 s pause between two loud stretches; a 0.3 s dip is kept.
+        let mut env = vec![-10f32; 500];
+        env[200..300].fill(-50.0);
+        env[400..430].fill(-50.0);
+        assert_eq!(silent_gaps(&env, 0.0, 5.0), vec![(2.15, 2.85)]);
+        assert!(silent_gaps(&vec![-10f32; 500], 0.0, 5.0).is_empty());
         assert!(zoom_filter(&[1.0], 1080, 1920).unwrap().starts_with("scale=w='2*trunc(1080*(1+0.15*(between(t,1.00,1.50)"));
     }
 }

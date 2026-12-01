@@ -9,7 +9,7 @@ use clipper_core::job::{self, Job};
 use clipper_core::render::{self, word_key, Burn, ClipEdit, Quality};
 use clipper_core::settings::Settings;
 use clipper_core::transcribe::{self, Transcript};
-use clipper_core::{avatar, models, paths, tools, Cancel};
+use clipper_core::{avatar, ideas, models, paths, tools, Cancel};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -254,7 +254,12 @@ fn probe_url(app: AppHandle, state: State<AppState>, url: String) -> u64 {
 }
 
 async fn process(job: &Job, count: usize, language: &str, cancel: &Cancel, on: &(dyn Fn(&str, f64) + Send + Sync)) -> anyhow::Result<()> {
-    let s = Settings::load();
+    let mut s = Settings::load();
+    // Signals switched off for this video on the job page.
+    let options: Value = std::fs::read(job.dir().join("options.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    for name in options["off"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        *analyze::weight_mut(&mut s.weights, name) = 0.0;
+    }
     tools::ensure_tools(cancel, on).await?;
     // Quick first look from loudness/chat/heatmap while speech recognition runs.
     if !s.transcribe {
@@ -295,10 +300,10 @@ fn start_job(app: AppHandle, state: State<AppState>, url: String, count: usize, 
 
 /// Re-run transcription (cached) + analysis on an existing job, e.g. with a new clip count.
 #[tauri::command]
-fn reprocess_job(app: AppHandle, state: State<AppState>, id: String, count: usize, language: String) -> u64 {
+fn reprocess_job(app: AppHandle, state: State<AppState>, id: String, count: usize, language: String, off: Vec<String>) -> u64 {
     spawn_task(&app, &state, move |cancel, emit| async move {
         let j = Job::load(&id)?;
-        std::fs::write(j.dir().join("options.json"), json!({ "count": count, "language": language }).to_string())?;
+        std::fs::write(j.dir().join("options.json"), json!({ "count": count, "language": language, "off": off }).to_string())?;
         // Edits belong to the old clip numbering.
         let clips = j.dir().join("clips");
         if clips.is_dir() {
@@ -358,7 +363,13 @@ fn get_job(id: String) -> R<Value> {
         .filter_map(|k| ClipEdit::load_or_create(&j, k.id, &s).ok())
         .map(|e| json!({ "clip_id": e.clip_id, "start": e.start, "end": e.end, "aspect": e.aspect }))
         .collect();
-    Ok(json!({ "job": j, "dir": j.dir(), "candidates": c, "options": options, "edits": edits, "has_transcript": j.dir().join("transcript.json").is_file() }))
+    let ideas: HashMap<usize, ideas::Ideas> =
+        c.iter().flat_map(|c| &c.candidates).map(|k| (k.id, ideas::ideas(&k.text, k.labels.first().map(String::as_str)))).collect();
+    let chapters = Transcript::load(&j).map(|t| ideas::chapters(&t.segments, j.duration)).unwrap_or_default();
+    Ok(json!({
+        "job": j, "dir": j.dir(), "candidates": c, "options": options, "edits": edits, "ideas": ideas, "chapters": chapters,
+        "has_transcript": j.dir().join("transcript.json").is_file(),
+    }))
 }
 
 // ---------- editor ----------
@@ -608,6 +619,26 @@ fn import_pack(path: String) -> R<String> {
 }
 
 /// Show a file or folder in Explorer.
+/// After the queue finishes: "sleep" or "shutdown" (60 s warning; `shutdown /a` cancels).
+#[tauri::command]
+fn power_action(action: String) -> R<()> {
+    let mut cmd = match action.as_str() {
+        "shutdown" => {
+            let mut c = std::process::Command::new("shutdown");
+            c.args(["/s", "/t", "60", "/c", "Clipper finished its queue. Run 'shutdown /a' to cancel."]);
+            c
+        }
+        "sleep" => {
+            let mut c = std::process::Command::new("rundll32.exe");
+            c.args(["powrprof.dll,SetSuspendState", "0,1,0"]);
+            c
+        }
+        other => return Err(anyhow::anyhow!("unknown power action {other}").into()),
+    };
+    cmd.spawn().map_err(anyhow::Error::from)?;
+    Ok(())
+}
+
 #[tauri::command]
 fn reveal(path: String) {
     let p = PathBuf::from(&path);
@@ -687,6 +718,7 @@ fn main() {
             list_packs,
             import_pack,
             reveal,
+            power_action,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Clipper");

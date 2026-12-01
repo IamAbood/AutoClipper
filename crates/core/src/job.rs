@@ -141,6 +141,9 @@ fn new_id(name: &str) -> Result<String> {
     Ok(format!("{secs}-{}", if clean.is_empty() { "video" } else { &clean }))
 }
 
+/// Audio-only files that get a generated picture on import.
+pub const AUDIO_EXTS: &[&str] = &["mp3", "wav", "m4a", "aac", "ogg", "opus", "flac", "wma"];
+
 /// Create a job from a video file on this PC (e.g. an OBS recording). The file is hard-linked
 /// into the job folder when on the same drive (no extra space), copied otherwise.
 pub async fn import_local(path: &Path, cancel: &Cancel, on: Progress<'_>) -> Result<Job> {
@@ -168,6 +171,22 @@ pub async fn import_local(path: &Path, cancel: &Cancel, on: Progress<'_>) -> Res
     };
     let dir = job.dir();
     std::fs::create_dir_all(&dir)?;
+    if AUDIO_EXTS.contains(&ext.as_str()) {
+        // Podcast / voice recording: a plain dark 1080p picture so every video feature works;
+        // the character and captions make it watchable.
+        let name = "video.mp4".to_string();
+        let args: Vec<String> = vec![
+            "-f".into(), "lavfi".into(), "-i".into(), "color=c=0x15151c:s=1920x1080:r=30".into(),
+            "-i".into(), path.to_string_lossy().into(), "-map".into(), "0:v".into(), "-map".into(), "1:a".into(),
+            "-shortest".into(), "-c:v".into(), "libx264".into(), "-preset".into(), "veryfast".into(), "-tune".into(), "stillimage".into(),
+            "-pix_fmt".into(), "yuv420p".into(), "-c:a".into(), "aac".into(), "-b:a".into(), "192k".into(),
+            dir.join(&name).to_string_lossy().into(),
+        ];
+        tools::ffmpeg(&args, job.duration, "Making a video from the audio", cancel, on).await?;
+        job.video = Some(name);
+        job.save()?;
+        return Ok(job);
+    }
     let name = format!("video.{ext}");
     if std::fs::hard_link(path, dir.join(&name)).is_err() {
         on("Copying video", f64::NAN);

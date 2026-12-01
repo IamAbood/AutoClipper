@@ -28,6 +28,20 @@
   let learned = $state('');
   let query = $state('');
   let hits = $state<any[] | null>(null);
+  let off = $state<string[]>([]);
+  let copied = $state('');
+
+  function copy(text: string) {
+    navigator.clipboard.writeText(text);
+    copied = text;
+    setTimeout(() => (copied = ''), 1500);
+  }
+  /** YouTube chapter timestamps: 0:00, 12:34, 1:02:03. */
+  function ytTime(s: number) {
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = Math.floor(s % 60);
+    return (h ? `${h}:${String(m).padStart(2, '0')}` : `${m}`) + ':' + String(x).padStart(2, '0');
+  }
+  const chapterText = $derived((data?.chapters ?? []).map((c: any) => `${ytTime(c.start)} ${c.title}`).join('\n'));
 
   const COLORS: Record<string, string> = {
     loudness: '#ffd400', chat: '#5ad19a', keywords: '#6aa7ff', heatmap: '#ff8a5c', speech_rate: '#c58aff', reactions: '#ff6fae',
@@ -43,6 +57,7 @@
       const s = await call<any>('get_settings');
       count = data.options?.count ?? s.clip_count;
       language = data.options?.language ?? s.language;
+      off = data.options?.off ?? [];
       outDir = s.output_dir;
       const prev = selected;
       selected = Object.fromEntries((data.candidates?.candidates ?? []).map((c: any) => [c.id, prev[c.id] ?? c.feedback >= 0]));
@@ -68,7 +83,7 @@
   async function rerun() {
     error = null;
     try {
-      await task('reprocess_job', { id, count, language }, (p) => (progress = p));
+      await task('reprocess_job', { id, count, language, off }, (p) => (progress = p));
       await load();
     } catch (e) {
       error = toError(e);
@@ -163,6 +178,13 @@
       <button onclick={rerun} disabled={!!progress || rough}>{data.candidates ? 'Re-run analysis' : 'Continue processing'}</button>
       <span class="small muted">Re-running resets manual edits. The transcript is reused unless the language or model changed.</span>
     </div>
+    <div class="row small">
+      <span>Use for this video:</span>
+      {#each Object.entries(LABELS) as [k, label]}
+        <label><input type="checkbox" checked={!off.includes(k)} onchange={(e) => (off = (e.currentTarget as HTMLInputElement).checked ? off.filter((x) => x !== k) : [...off, k])} /> {label}</label>
+      {/each}
+      {#if off.length}<span class="muted">(click Re-run analysis to apply)</span>{/if}
+    </div>
     <Busy p={progress} />
   </section>
 
@@ -233,12 +255,34 @@
             <div class="small"><strong>{c.start_reason}</strong></div>
           {/if}
           {#if c.text}<blockquote dir="auto">{c.text.length > 280 ? c.text.slice(0, 280) + '…' : c.text}</blockquote>{/if}
+          {#if data.ideas?.[c.id] && c.text}
+            {@const idea = data.ideas[c.id]}
+            <div class="small ideas">
+              <strong>Title ideas</strong> <span class="muted">(click to copy)</span>
+              {#each idea.titles as title}<button class="link idea" dir="auto" onclick={() => copy(title)}>{title}</button>{/each}
+              <button class="link idea muted" dir="auto" onclick={() => copy(idea.hashtags.join(' '))}>{idea.hashtags.join(' ')}</button>
+            </div>
+          {/if}
         </article>
       {:else}
         <p class="muted">No interesting moments found (the score never rose above its baseline).</p>
       {/each}
     </div>
     {#if learned}<div class="small muted">{learned}</div>{/if}
+    {#if copied}<div class="small" style="color:var(--good)">Copied: {copied}</div>{/if}
+
+    {#if data.chapters?.length && !rough}
+      <section class="panel col">
+        <div class="row">
+          <h2 class="grow" style="margin:0">Chapters</h2>
+          <button onclick={() => copy(chapterText)}>Copy for YouTube description</button>
+        </div>
+        <span class="small muted">Where the topic changes, from the words used. Rename them before posting.</span>
+        {#each data.chapters as ch}
+          <div class="row small"><span class="tag">{ytTime(ch.start)}</span><span dir="auto">{ch.title}</span></div>
+        {/each}
+      </section>
+    {/if}
 
     {#if !rough}
       <section class="panel col">
@@ -279,5 +323,7 @@
   .down { opacity: .55; }
   .vote { padding: 2px 6px; opacity: .5; }
   .vote.on { opacity: 1; border-color: var(--accent); }
+  .ideas { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
+  .idea { text-align: left; }
   .hit { border-top: 1px solid var(--line); padding-top: 4px; }
 </style>

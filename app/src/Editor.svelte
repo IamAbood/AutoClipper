@@ -19,6 +19,10 @@
   let previewStamp = $state(0);
   let savedNote = $state('');
   let platform = $state('');
+  let presets = $state<any[]>([]);
+  let presetSel = $state('');
+  // What a style preset carries (not the clip's range, words or crop path).
+  const STYLE = ['aspect', 'layout', 'cam', 'split_top', 'captions', 'caption', 'avatar', 'zoom_punch', 'music', 'music_volume', 'cut_silence'];
 
   let video = $state<HTMLVideoElement>();
   let t = $state(0);
@@ -60,6 +64,7 @@
       videoPath = p.video;
       apply(p);
       packs = await call('list_packs');
+      presets = (await call<any>('get_settings')).presets ?? [];
     } catch (e) {
       error = toError(e);
     }
@@ -130,7 +135,8 @@
     return a[1] + ((b[1] - a[1]) * (s - a[0])) / Math.max(b[0] - a[0], 1e-6);
   }
   const split = $derived(edit?.layout === 'split');
-  const portrait = $derived(edit?.aspect === '9:16' || split);
+  const blur = $derived(edit?.layout === 'blur');
+  const portrait = $derived(edit?.aspect === '9:16' || split || blur);
   const frameH = $derived(portrait ? 600 : 420);
   const frameW = $derived(portrait ? (frameH * 9) / 16 : (frameH * vw) / vh);
   const cropNow = $derived(edit ? cropAt(t) : 0.5);
@@ -196,10 +202,21 @@
       k.fillRect((cam.x + cam.w) * s - 7, (cam.y + cam.h) * s - 7, 10, 10);
     }
   }
+  /** Whole picture fitted into 9:16 over a blurred, zoomed copy (mirrors the renderer). */
+  function drawBlur() {
+    const c = cv?.getContext('2d');
+    if (!c || !video?.videoWidth) return;
+    const sw = video.videoWidth, sh = video.videoHeight;
+    const cover = Math.max(frameW / sw, frameH / sh), fit = Math.min(frameW / sw, frameH / sh);
+    c.filter = 'blur(12px)';
+    c.drawImage(video, (frameW - sw * cover) / 2, (frameH - sh * cover) / 2, sw * cover, sh * cover);
+    c.filter = 'none';
+    c.drawImage(video, (frameW - sw * fit) / 2, (frameH - sh * fit) / 2, sw * fit, sh * fit);
+  }
   $effect(() => {
-    if (!split) return;
+    if (!split && !blur) return;
     let alive = true;
-    const loop = () => { if (!alive) return; drawSplit(); requestAnimationFrame(loop); };
+    const loop = () => { if (!alive) return; if (blur) drawBlur(); else drawSplit(); requestAnimationFrame(loop); };
     loop();
     return () => { alive = false; };
   });
@@ -230,7 +247,7 @@
     el.addEventListener('pointerup', onUp);
   }
   function dragCrop(e: PointerEvent) {
-    if (!portrait) return;
+    if (!portrait || blur) return;
     const span = split ? frameW * 2 : vid.w - frameW;
     if (span <= 0) return;
     edit.follow = []; // dragging takes over from auto-follow
@@ -310,7 +327,32 @@
   // ---- format helpers ----
   function setLayout(l: string) {
     edit.layout = l;
-    if (l === 'split') edit.aspect = '9:16';
+    if (l !== 'single') edit.aspect = '9:16';
+  }
+  async function savePreset() {
+    const name = prompt('Name for this style (layout, captions, character, music…)', presetSel || '')?.trim();
+    if (!name) return;
+    try {
+      const s = await call<any>('get_settings');
+      const style = JSON.stringify(Object.fromEntries(STYLE.map((k) => [k, edit[k]])));
+      s.presets = [...(s.presets ?? []).filter((p: any) => p.name !== name), { name, style }];
+      presets = (await call<any>('save_settings', { settings: s })).presets;
+      presetSel = name;
+    } catch (e) {
+      error = toError(e);
+    }
+  }
+  function applyPreset(name: string) {
+    presetSel = name;
+    const p = presets.find((x) => x.name === name);
+    if (p) Object.assign(edit, JSON.parse(p.style));
+  }
+  async function deletePreset() {
+    if (!presetSel || !confirm(`Delete the style "${presetSel}"?`)) return;
+    const s = await call<any>('get_settings');
+    s.presets = (s.presets ?? []).filter((p: any) => p.name !== presetSel);
+    presets = (await call<any>('save_settings', { settings: s })).presets;
+    presetSel = '';
   }
   function usePlatform(key: string) {
     platform = key;
@@ -396,8 +438,8 @@
       <div role="presentation" class="frame" style="width:{frameW}px;height:{frameH}px" onpointerdown={dragCrop} class:croppable={portrait}>
         <!-- svelte-ignore a11y_media_has_caption -->
         <video bind:this={video} src={fileUrl(videoPath)} onloadedmetadata={onMeta} onseeked={() => (t = video!.currentTime)}
-          style="width:{vid.w}px;height:{vid.h}px;left:{vid.left}px;top:{vid.top}px;opacity:{split ? 0 : 1}" preload="auto"></video>
-        {#if split}<canvas bind:this={cv} width={frameW} height={frameH} class="splitcv"></canvas>{/if}
+          style="width:{vid.w}px;height:{vid.h}px;left:{vid.left}px;top:{vid.top}px;opacity:{split || blur ? 0 : 1}" preload="auto"></video>
+        {#if split || blur}<canvas bind:this={cv} width={frameW} height={frameH} class="splitcv"></canvas>{/if}
         {#if edit.title.trim()}
           <div class="title" dir="auto" style="font-size:{capSize * 0.85}px">{edit.title}</div>
         {/if}
@@ -422,7 +464,7 @@
           <div class="unsafe" style="right:0;top:{safe.top * 100}%;bottom:{safe.bottom * 100}%;width:{safe.right * 100}%"></div>
         {/if}
       </div>
-      {#if portrait}<span class="small muted">Drag the picture sideways to move the crop{split ? ' (gameplay part)' : ''}. Drag the character to move it; corner to resize.{safe ? ' Red areas get covered by ' + safe.name + ' buttons.' : ''}</span>{/if}
+      {#if portrait && !blur}<span class="small muted">Drag the picture sideways to move the crop{split ? ' (gameplay part)' : ''}. Drag the character to move it; corner to resize.{safe ? ' Red areas get covered by ' + safe.name + ' buttons.' : ''}</span>{/if}
 
       <div class="row">
         <button onclick={togglePlay} style="width:80px">{playing ? 'Pause' : 'Play'}</button>
@@ -450,9 +492,10 @@
       <section class="panel col">
         <h3>Format</h3>
         <div class="row">
-          <label><input type="radio" checked={edit.layout !== 'split' && edit.aspect === '9:16'} onchange={() => { setLayout('single'); edit.aspect = '9:16'; }} /> 9:16 vertical</label>
+          <label><input type="radio" checked={edit.layout === 'single' && edit.aspect === '9:16'} onchange={() => { setLayout('single'); edit.aspect = '9:16'; }} /> 9:16 vertical</label>
+          <label><input type="radio" checked={blur} onchange={() => setLayout('blur')} /> 9:16 whole picture, blurred background</label>
           <label><input type="radio" checked={split} onchange={() => setLayout('split')} /> 9:16 split (two people, or facecam + game)</label>
-          <label><input type="radio" checked={edit.layout !== 'split' && edit.aspect === '16:9'} onchange={() => { setLayout('single'); edit.aspect = '16:9'; }} /> 16:9 original</label>
+          <label><input type="radio" checked={edit.layout === 'single' && edit.aspect === '16:9'} onchange={() => { setLayout('single'); edit.aspect = '16:9'; }} /> 16:9 original</label>
         </div>
         {#if split}
           <span class="small muted">Drag the yellow box onto the top person (or facecam); drag its corner to resize. Drag the main picture sideways for the bottom person.</span>
@@ -479,7 +522,7 @@
           </div>
         {/if}
         {#if portrait}
-          <div class="row">
+          <div class="row" class:hidden={blur}>
             <button onclick={autoFollow} disabled={!!progress}>Auto-follow action</button>
             {#if edit.follow.length}<span class="tag">following</span><button class="link small" onclick={() => (edit.follow = [])}>Stop following</button>{/if}
           </div>
@@ -495,6 +538,7 @@
         <div class="row">
           <label><input type="checkbox" bind:checked={edit.captions} /> Captions</label>
           <label><input type="checkbox" bind:checked={edit.zoom_punch} /> Zoom on loud hits</label>
+          <label title="Pauses are cut out when the clip is rendered (not in this live view)"><input type="checkbox" bind:checked={edit.cut_silence} /> Cut pauses</label>
           <label><input type="checkbox" bind:checked={edit.avatar.enabled} /> Character</label>
           <select bind:value={edit.avatar.pack} disabled={!edit.avatar.enabled}>
             {#each packs as p}<option value={p}>{p}</option>{/each}
@@ -519,6 +563,18 @@
             <button onclick={pickMusic}>Add music…</button>
             <span class="small muted">quieter while people talk</span>
           {/if}
+        </div>
+      </section>
+
+      <section class="panel col">
+        <h3>Style presets</h3>
+        <div class="row">
+          <select value={presetSel} onchange={(e) => applyPreset((e.currentTarget as HTMLSelectElement).value)}>
+            <option value="">{presets.length ? 'Apply a saved style…' : 'No saved styles yet'}</option>
+            {#each presets as p}<option value={p.name}>{p.name}</option>{/each}
+          </select>
+          <button onclick={savePreset}>Save this style…</button>
+          {#if presetSel}<button class="link small" onclick={deletePreset}>Delete</button>{/if}
         </div>
       </section>
 
@@ -590,6 +646,7 @@
   .timeline .shot { position: absolute; top: 0; bottom: 0; width: 3px; margin-left: -1px; background: #6aa7ff; pointer-events: none; }
   .shots { border-top: 1px solid var(--line); padding-top: 6px; gap: 6px; }
   .timeline .ph { position: absolute; top: 0; bottom: 0; width: 2px; background: #fff; pointer-events: none; }
+  .hidden { display: none; }
   .side { min-width: 360px; }
   .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 180px; }
   .words { display: flex; flex-wrap: wrap; gap: 6px; max-height: 340px; overflow: auto; }

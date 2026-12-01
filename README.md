@@ -45,10 +45,16 @@ machine-learning part is Whisper, which turns speech into text on your own PC.
    the final clips replace them automatically.
 5. 👍 / 👎 on a clip teaches Clipper your taste: it shifts the signal weights a little each time.
 6. **Find a moment yourself**: search for any word said in the video and click **Make clip**.
+7. **Title ideas** under each clip (a catchy line from the clip, a mood title, hashtags): click to copy.
+8. **Chapters** for long videos (where the topic changes): **Copy for YouTube description**.
+9. **Use for this video**: untick signals that don't fit (e.g. Chat on a stream with spammy chat),
+   then **Re-run analysis**.
 
 More ways in:
-- **Open video file…** clips a recording on your PC (e.g. from OBS).
-- **Add several links at once** queues them; they're processed one after another.
+- **Open video or audio file…** clips a recording on your PC (e.g. from OBS). Audio files (MP3, WAV,
+  M4A…) such as podcasts get a plain background picture; the character and captions do the rest.
+- **Add several links at once** queues them; they're processed one after another. **When done** can
+  sleep or shut down the PC after the queue (shutdown waits 60 s; run `shutdown /a` to cancel).
 - **Watched channels**: add a channel link and Clipper clips new uploads automatically while it's open
   (checks every 30 minutes).
 
@@ -58,6 +64,8 @@ Click **Edit**:
   You can extend past the auto-picked range.
 - **9:16 vertical**: drag the picture sideways to choose what's in frame, or **Auto-follow action**
   to let the crop follow the movement.
+- **9:16 whole picture, blurred background**: the full 16:9 picture in the middle, with a blurred
+  copy filling the rest of the frame (nothing gets cropped off).
 - **9:16 split**: two people (podcasts) or facecam + gameplay. Drag the yellow box onto the top
   person, drag the picture for the bottom one, and set the size with **Top part size** (50/50 for
   podcasts). Under **Who's on screen**, move the playhead and pick *Both*, *Top person only* or
@@ -65,7 +73,10 @@ Click **Edit**:
 - **Platform** (TikTok / Shorts / Reels) trims to the length limit and shows in red where the app's
   buttons will cover the video.
 - **Hook text** at the top, **Zoom on loud hits**, caption styles (Classic / Pop / Bounce / Boxed),
-  **emoji on keywords**, and **background music** that gets quieter while people talk.
+  **emoji on keywords**, **background music** that gets quieter while people talk, and **Cut pauses**
+  (silences are cut out when rendering; the live view still shows them).
+- **Style presets**: **Save this style…** stores the layout, captions, character, music and other
+  settings under a name; pick it on any other clip to apply it in one go.
 - **Character**: drag it to move, drag the yellow corner to resize, or untick *Character*.
 - **Captions**: fix any word in the word list (timings stay). Empty a word to remove it.
 - **Render preview** makes a quick low-res version showing exactly what the export will look like.
