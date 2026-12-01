@@ -256,6 +256,11 @@ fn probe_url(app: AppHandle, state: State<AppState>, url: String) -> u64 {
 async fn process(job: &Job, count: usize, language: &str, cancel: &Cancel, on: &(dyn Fn(&str, f64) + Send + Sync)) -> anyhow::Result<()> {
     let s = Settings::load();
     tools::ensure_tools(cancel, on).await?;
+    // Quick first look from loudness/chat/heatmap while speech recognition runs.
+    if !job.dir().join("transcript.json").is_file() {
+        on("Finding rough picks", f64::NAN);
+        analyze::analyze(job, &s, count, cancel, on).await?;
+    }
     transcribe::transcribe(job, &s.whisper_model, language, cancel, on).await?;
     analyze::analyze(job, &s, count, cancel, on).await?;
     Ok(())
@@ -267,11 +272,16 @@ fn start_job(app: AppHandle, state: State<AppState>, url: String, count: usize, 
     spawn_task(&app, &state, move |cancel, emit| async move {
         let on = &*emit;
         tools::ensure_tools(&cancel, on).await?;
-        let info = match cached {
-            Some(i) => i,
-            None => job::probe(&url, &cancel).await?,
+        let local = Path::new(url.trim());
+        let j = if local.is_absolute() && local.is_file() {
+            job::import_local(local, &cancel, on).await?
+        } else {
+            let info = match cached {
+                Some(i) => i,
+                None => job::probe(&url, &cancel).await?,
+            };
+            job::download(&url, info, &cancel, on).await?
         };
-        let j = job::download(&url, info, &cancel, on).await?;
         // Remember per-job choices so "re-run" can reuse them.
         std::fs::write(j.dir().join("options.json"), json!({ "count": count, "language": language }).to_string())?;
         process(&j, count, &language, &cancel, on).await?;
@@ -359,7 +369,8 @@ fn clip_payload(j: &Job, e: &ClipEdit) -> Value {
         .map(|w| {
             let key = word_key(w);
             let text = e.text_overrides.get(&key).cloned().unwrap_or_else(|| w.text.clone());
-            json!({ "key": key, "start": w.start, "end": w.end, "original": w.text, "text": text })
+            let emoji = e.caption.emoji.then(|| clipper_core::captions::emoji_for(&text)).flatten();
+            json!({ "key": key, "start": w.start, "end": w.end, "original": w.text, "text": text, "emoji": emoji })
         })
         .collect();
     let dir = ClipEdit::dir(j, e.clip_id);
@@ -441,6 +452,134 @@ fn export_clips(app: AppHandle, state: State<AppState>, job_id: String, clip_ids
             files.extend(export::export_clip(&j, &e, &s, Path::new(&out_dir), formats, &cancel, &on).await?);
         }
         Ok(json!({ "dir": out_dir, "files": files }))
+    })
+}
+
+/// One video made of several clips with crossfades.
+#[tauri::command]
+fn export_compilation(app: AppHandle, state: State<AppState>, job_id: String, clip_ids: Vec<usize>, out_dir: String) -> u64 {
+    spawn_task(&app, &state, move |cancel, emit| async move {
+        let j = Job::load(&job_id)?;
+        let s = Settings::load();
+        let edits = clip_ids.iter().map(|&id| ClipEdit::load_or_create(&j, id, &s)).collect::<anyhow::Result<Vec<_>>>()?;
+        let out = Path::new(&out_dir).join(format!("{} - compilation.mp4", export::safe_name(&j.title)));
+        std::fs::create_dir_all(&out_dir)?;
+        export::compilation(&j, &edits, &s, &out, &cancel, &*emit).await?;
+        Ok(json!({ "dir": out_dir, "files": [out] }))
+    })
+}
+
+// ---------- find clips yourself, votes, auto-follow ----------
+
+/// Transcript sentences containing `query` (case/diacritics-insensitive, word prefixes).
+#[tauri::command]
+fn search_transcript(id: String, query: String) -> R<Vec<Value>> {
+    let j = Job::load(&id)?;
+    let t = Transcript::load(&j).map_err(|_| anyhow::anyhow!("this job has no transcript yet"))?;
+    let q: Vec<String> = query.split_whitespace().map(clipper_core::signals::normalize).filter(|w| !w.is_empty()).collect();
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(t.segments
+        .iter()
+        .filter(|seg| {
+            let toks: Vec<String> = seg.words.iter().map(|w| clipper_core::signals::normalize(&w.text)).collect();
+            toks.windows(q.len()).any(|win| win.iter().zip(&q).all(|(t, q)| t.starts_with(q.as_str())))
+        })
+        .take(200)
+        .map(|seg| json!({ "start": seg.start, "end": seg.end, "text": seg.words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ") }))
+        .collect())
+}
+
+/// Add a clip you picked yourself. Returns its id.
+#[tauri::command]
+fn add_clip(job_id: String, start: f64, end: f64, why: String) -> R<usize> {
+    let j = Job::load(&job_id)?;
+    let mut c = Candidates::load(&j).map_err(|_| anyhow::anyhow!("finish processing this job first"))?;
+    let id = c.add_manual(&j, start.max(0.0), end.max(start + 1.0), &why);
+    c.save(&j)?;
+    Ok(id)
+}
+
+/// Vote on a clip (1 good, -1 bad, 0 clear). Nudges the signal weights; returns them.
+#[tauri::command]
+fn clip_feedback(job_id: String, clip_id: usize, vote: i8) -> R<Value> {
+    let j = Job::load(&job_id)?;
+    let mut c = Candidates::load(&j)?;
+    let cand = c.candidates.iter_mut().find(|k| k.id == clip_id).ok_or_else(|| anyhow::anyhow!("no clip #{clip_id}"))?;
+    let mut s = Settings::load();
+    analyze::learn(&mut s.weights, &cand.breakdown, -(cand.feedback as f64)); // undo the old vote
+    cand.feedback = vote.clamp(-1, 1);
+    analyze::learn(&mut s.weights, &cand.breakdown, cand.feedback as f64);
+    c.save(&j)?;
+    s.save()?;
+    Ok(json!(s.weights))
+}
+
+/// Auto-follow path for the clip as currently edited (the editor stores it in the edit).
+#[tauri::command]
+fn follow_clip(app: AppHandle, state: State<AppState>, edit: ClipEdit) -> u64 {
+    spawn_task(&app, &state, move |cancel, emit| async move {
+        let j = Job::load(&edit.job_id)?;
+        Ok(json!(clipper_core::follow::follow_path(&j, &edit, &cancel, &*emit).await?))
+    })
+}
+
+// ---------- watched channels ----------
+
+#[tauri::command]
+fn watch_add(app: AppHandle, state: State<AppState>, url: String) -> u64 {
+    spawn_task(&app, &state, move |cancel, emit| async move {
+        tools::ensure_tools(&cancel, &*emit).await?;
+        emit("Reading channel", f64::NAN);
+        let vids = job::latest_videos(&url, &cancel).await?;
+        anyhow::ensure!(!vids.is_empty(), "no videos found at that link. Try the channel's Videos or Live page.");
+        let mut s = Settings::load();
+        s.watch.retain(|w| w.url != url);
+        // Existing videos count as seen: only new uploads get clipped.
+        s.watch.push(clipper_core::settings::Watch { url, seen: vids.into_iter().map(|v| v.0).collect() });
+        s.save()?;
+        Ok(json!(s.watch))
+    })
+}
+
+#[tauri::command]
+fn watch_remove(url: String) -> R<Value> {
+    let mut s = Settings::load();
+    s.watch.retain(|w| w.url != url);
+    s.save()?;
+    Ok(json!(s.watch))
+}
+
+/// New uploads on watched channels since the last check (marked seen).
+#[tauri::command]
+fn check_watched(app: AppHandle, state: State<AppState>) -> u64 {
+    spawn_task(&app, &state, move |cancel, _emit| async move {
+        let mut fresh = Vec::new();
+        let mut watch = Settings::load().watch;
+        if watch.is_empty() || !tools::all_installed() {
+            return Ok(json!(fresh));
+        }
+        for w in &mut watch {
+            match job::latest_videos(&w.url, &cancel).await {
+                Ok(vids) => {
+                    for (id, url) in vids {
+                        if !w.seen.contains(&id) {
+                            w.seen.push(id);
+                            fresh.push(url);
+                        }
+                    }
+                    let n = w.seen.len();
+                    w.seen.drain(..n.saturating_sub(200));
+                }
+                Err(e) => tracing::warn!("checking {} failed: {e:#}", w.url),
+            }
+        }
+        // Re-read so settings saved meanwhile aren't lost; only `watch` changes here.
+        let mut s = Settings::load();
+        s.watch = watch;
+        s.save()?;
+        Ok(json!(fresh))
     })
 }
 
@@ -526,6 +665,14 @@ fn main() {
             restart_app,
             check_update,
             install_update,
+            export_compilation,
+            search_transcript,
+            add_clip,
+            clip_feedback,
+            follow_clip,
+            watch_add,
+            watch_remove,
+            check_watched,
             get_job,
             get_clip,
             save_edit,

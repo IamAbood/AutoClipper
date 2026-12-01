@@ -14,7 +14,7 @@ machine-learning part is Whisper, which turns speech into text on your own PC.
 ## For friends: install and use
 
 ### 1. Install
-1. Get `Clipper_0.2.0_x64-setup.exe` from whoever sent you this.
+1. Get `Clipper_0.4.0_x64-setup.exe` from whoever sent you this.
 2. Double-click it. Windows SmartScreen may say *"Windows protected your PC"* because the app
    isn't code-signed → click **More info → Run anyway**.
 3. The installer asks **who to install for** ("Anyone" installs into Program Files and needs admin;
@@ -32,21 +32,40 @@ machine-learning part is Whisper, which turns speech into text on your own PC.
    You'll see the title, length, and whether chat replay / "most replayed" data exists.
 2. Choose how many clips and the language (Auto / English / Arabic), then **Find clips**.
    Long streams take a while — downloading plus speech recognition. You can cancel any time.
-3. You get a list of clips. Each shows **why** it was picked (coloured bars per signal) and
-   **why it starts and ends** where it does. Clips are as long as the moment (10 s – 3 min by default).
+3. You get a list of clips. Each shows **why** it was picked (coloured bars per signal), **why it
+   starts and ends** where it does, and a mood tag (😂 funny / 🔥 hype / 😱 shocking) from chat and speech.
+   Clips are as long as the moment (10 s – 3 min by default).
+4. **Rough picks** show up while speech recognition is still running (open the job from the list);
+   the final clips replace them automatically.
+5. 👍 / 👎 on a clip teaches Clipper your taste: it shifts the signal weights a little each time.
+6. **Find a moment yourself**: search for any word said in the video and click **Make clip**.
+
+More ways in:
+- **Open video file…** clips a recording on your PC (e.g. from OBS).
+- **Add several links at once** queues them; they're processed one after another.
+- **Watched channels**: add a channel link and Clipper clips new uploads automatically while it's open
+  (checks every 30 minutes).
 
 ### 4. Edit a clip
 Click **Edit**:
 - **Play / Space** to preview; drag the yellow handles on the timeline or type start/end times.
   You can extend past the auto-picked range.
-- **9:16 vertical**: drag the picture sideways to choose what's in frame.
+- **9:16 vertical**: drag the picture sideways to choose what's in frame, or **Auto-follow action**
+  to let the crop follow the movement.
+- **9:16 split**: facecam on top, gameplay below. Drag the yellow box onto the facecam.
+- **Platform** (TikTok / Shorts / Reels) trims to the length limit and shows in red where the app's
+  buttons will cover the video.
+- **Hook text** at the top, **Zoom on loud hits**, caption styles (Classic / Pop / Bounce / Boxed),
+  **emoji on keywords**, and **background music** that gets quieter while people talk.
 - **Character**: drag it to move, drag the yellow corner to resize, or untick *Character*.
 - **Captions**: fix any word in the word list (timings stay). Empty a word to remove it.
 - **Render preview** makes a quick low-res version showing exactly what the export will look like.
 - Changes save automatically. **Reset to auto** goes back to the original clip.
 
 ### 5. Export
-Back on the clip list, tick the clips you want, choose formats and a folder, then **Export**:
+Back on the clip list, tick the clips you want, choose formats and a folder, then **Export**.
+**Export everything** does every clip in every format; **Make compilation** joins the ticked clips
+into one video with crossfades.
 
 | Format | What you get |
 |---|---|
@@ -54,6 +73,7 @@ Back on the clip list, tick the clips you want, choose formats and a folder, the
 | SRT | Caption file |
 | Clipper project | `.clipproj` — reopen later with **Open project…** on the home screen |
 | Premiere / Resolve | Folder with an XML timeline (source video with in/out points), captions SRT and the character as a transparent `.mov` overlay. In Premiere: *File → Import* the XML. In Resolve: *File → Import → Timeline*. |
+| Thumbnail | JPG of the clip's loudest moment with the hook text (or video title) on it |
 | CapCut kit | Folder with a clean MP4 (no captions), SRT, transparent character `.mov`, and a README with import steps. (CapCut's own project format is private/encrypted, so Clipper doesn't write CapCut projects.) |
 
 ### Your own character
@@ -122,13 +142,15 @@ clipper transcribe <job> [--model M] [--lang auto|en|ar]
 clipper analyze <job> [--count N]
 clipper render <job> <clip> [--aspect 9:16|16:9] [--quality proxy|full]
 clipper export <job> <clip> <folder> [--formats mp4,srt,clipproj,fcpxml,capcut]
+clipper compile <job> <clip,clip,...> <out.mp4>
 clipper caption-test <out.png>      # renders an Arabic + Latin caption sample
 ```
 
 ### How clips are chosen
 1. Per-second signals, each a z-score over the whole video: loudness spikes vs a 60 s rolling
    baseline; chat messages/s (+ weighted emote/keyword hits) vs a 2 min baseline; weighted
-   transcript keywords; YouTube heatmap; bursts of short words while the audio is loud.
+   transcript keywords; YouTube heatmap; bursts of short words while the audio is loud; audio reactions (sudden loud after silence,
+   sustained screaming, laughter-like fast loudness pulses).
 2. Combined score = Σ weight × clamp(z, 0, 6), smoothed over 3 s.
 3. Repeatedly take the highest remaining peak. Grow left and right while the score stays above
    `baseline + sustain × (peak − baseline)`, tolerating dips up to `max_gap` seconds. Add

@@ -101,16 +101,8 @@ pub fn duration_of(info: &Value) -> f64 {
 /// Chat/heatmap failures are logged and skipped; only the video is required.
 pub async fn download(url: &str, info: Value, cancel: &Cancel, on: Progress<'_>) -> Result<Job> {
     let url = validate_url(url)?.to_string();
-    let vid: String = info["id"]
-        .as_str()
-        .unwrap_or("video")
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .take(40)
-        .collect();
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
     let mut job = Job {
-        id: format!("{secs}-{vid}"),
+        id: new_id(info["id"].as_str().unwrap_or("video"))?,
         url,
         title: title_of(&info),
         duration: duration_of(&info),
@@ -141,6 +133,80 @@ pub async fn download(url: &str, info: Value, cancel: &Cancel, on: Progress<'_>)
     }
     job.save()?;
     Ok(job)
+}
+
+fn new_id(name: &str) -> Result<String> {
+    let clean: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(40).collect();
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+    Ok(format!("{secs}-{}", if clean.is_empty() { "video" } else { &clean }))
+}
+
+/// Create a job from a video file on this PC (e.g. an OBS recording). The file is hard-linked
+/// into the job folder when on the same drive (no extra space), copied otherwise.
+pub async fn import_local(path: &Path, cancel: &Cancel, on: Progress<'_>) -> Result<Job> {
+    anyhow::ensure!(path.is_file(), "file not found: {}", path.display());
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "video".into());
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_else(|| "mp4".into());
+    let dur = tools::run(
+        Tool::Ffprobe,
+        ["-v".as_ref(), "error".as_ref(), "-show_entries".as_ref(), "format=duration".as_ref(), "-of".as_ref(), "csv=p=0".as_ref(), path.as_os_str()],
+        None,
+        cancel,
+        |_, _| {},
+    )
+    .await
+    .context("this file doesn't look like a video ffmpeg can read")?;
+    let mut job = Job {
+        id: new_id(&stem)?,
+        url: path.to_string_lossy().into_owned(),
+        title: stem,
+        duration: dur.trim().parse().unwrap_or(0.0),
+        extractor: "Local file".into(),
+        video: None,
+        chat: None,
+        heatmap: None,
+    };
+    let dir = job.dir();
+    std::fs::create_dir_all(&dir)?;
+    let name = format!("video.{ext}");
+    if std::fs::hard_link(path, dir.join(&name)).is_err() {
+        on("Copying video", f64::NAN);
+        tokio::fs::copy(path, dir.join(&name)).await.with_context(|| format!("copying {}", path.display()))?;
+    }
+    job.video = Some(name);
+    job.save()?;
+    Ok(job)
+}
+
+/// Newest videos on a channel / VOD page: (id, url), newest first, at most 5 per tab.
+/// YouTube channel roots list their tabs (Videos, Live), so up to 3 tabs are read.
+pub async fn latest_videos(url: &str, cancel: &Cancel) -> Result<Vec<(String, String)>> {
+    async fn list(url: &str, cancel: &Cancel) -> Result<Vec<Value>> {
+        let out = ytdlp(&["--flat-playlist".as_ref(), "-J".as_ref(), "--playlist-end".as_ref(), "5".as_ref(), url.as_ref()], cancel, |_, _| {}).await?;
+        let v: Value = serde_json::from_str(&out).context("yt-dlp returned invalid JSON")?;
+        Ok(v["entries"].as_array().cloned().unwrap_or_default())
+    }
+    let url = validate_url(url)?.to_string();
+    let mut out = Vec::new();
+    let entries = list(&url, cancel).await?;
+    let tabs: Vec<String> = entries.iter().filter(|e| e["ie_key"] == "YoutubeTab").filter_map(|e| e["url"].as_str().map(String::from)).collect();
+    let entries = if tabs.is_empty() {
+        entries
+    } else {
+        let mut all = Vec::new();
+        for t in tabs.iter().take(3) {
+            all.extend(list(t, cancel).await.unwrap_or_default());
+        }
+        all
+    };
+    for e in entries {
+        let id = e["id"].as_str().unwrap_or_default().to_string();
+        let link = e["url"].as_str().or(e["webpage_url"].as_str()).unwrap_or_default().to_string();
+        if !id.is_empty() && link.starts_with("http") {
+            out.push((id, link));
+        }
+    }
+    Ok(out)
 }
 
 async fn download_video(dir: &Path, cancel: &Cancel, on: Progress<'_>) -> Result<String> {

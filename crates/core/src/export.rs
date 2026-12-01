@@ -21,11 +21,13 @@ pub struct Formats {
     pub clipproj: bool,
     pub fcpxml: bool,
     pub capcut: bool,
+    #[serde(default)]
+    pub thumbnail: bool,
 }
 
 impl Default for Formats {
     fn default() -> Self {
-        Formats { mp4: true, srt: true, clipproj: true, fcpxml: false, capcut: false }
+        Formats { mp4: true, srt: true, clipproj: true, fcpxml: false, capcut: false, thumbnail: false }
     }
 }
 
@@ -105,6 +107,11 @@ pub async fn export_clip(
         std::fs::write(&p, xml)?;
         written.push(dir);
     }
+    if f.thumbnail {
+        let p = out_dir.join(format!("{base} - thumbnail.jpg"));
+        thumbnail(job, edit, &p, cancel, on).await?;
+        written.push(p);
+    }
     if f.capcut {
         let dir = out_dir.join(format!("{base} (CapCut kit)"));
         std::fs::create_dir_all(&dir)?;
@@ -118,6 +125,75 @@ pub async fn export_clip(
         written.push(dir);
     }
     Ok(written)
+}
+
+/// Thumbnail JPG: the clip's loudest second, framed like the clip, with the hook text
+/// (or the video title) in a big box on top.
+pub async fn thumbnail(job: &Job, edit: &ClipEdit, out: &Path, cancel: &Cancel, on: Progress<'_>) -> Result<()> {
+    crate::audio::ensure_audio(job, cancel, on).await?;
+    let env = crate::audio::ensure_envelope(job)?;
+    let loud = crate::signals::loudness_per_second(&env, edit.end.ceil() as usize + 1);
+    let (a, b) = (edit.start as usize, (edit.end as usize).min(loud.len()));
+    let t = (a..b.max(a + 1).min(loud.len())).max_by(|x, y| loud[*x].total_cmp(&loud[*y])).map_or(edit.start, |s| s as f64 + 0.5);
+    let t = t.clamp(edit.start, edit.end);
+    let video = job.video_path()?;
+    let src = render::probe_size(&video, cancel).await?;
+    let still = ClipEdit { follow: Vec::new(), crop_x: edit.crop_at(t), zoom_punch: false, ..edit.clone() };
+    let (ow, oh, geo) = render::frame_filter(src, &still, Quality::Full);
+    let title = if edit.title.trim().is_empty() { job.title.clone() } else { edit.title.clone() };
+    let style = crate::settings::CaptionStyle { size: (edit.caption.size as f64 * 1.5) as u32, ..edit.caption.clone() };
+    captions::ensure_fonts()?;
+    let dir = ClipEdit::dir(job, edit.clip_id);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("thumb.ass"), captions::build_ass(&[], &style, ow, oh, &title))?;
+    let args: Vec<String> = vec![
+        "-ss".into(), format!("{t:.3}"), "-i".into(), video.to_string_lossy().into(),
+        "-filter_complex".into(),
+        format!("[0:v]{geo},setsar=1,subtitles=filename=clips/{}/thumb.ass:fontsdir=../../fonts[v]", edit.clip_id),
+        "-map".into(), "[v]".into(), "-frames:v".into(), "1".into(), "-q:v".into(), "2".into(), out.to_string_lossy().into(),
+    ];
+    tools::ffmpeg_in(&args, Some(&job.dir()), None, 0.0, "Making thumbnail", cancel, on).await
+}
+
+/// Join clips (in the given order) into one video with 0.3 s crossfades.
+pub async fn compilation(job: &Job, edits: &[ClipEdit], s: &Settings, out: &Path, cancel: &Cancel, on: Progress<'_>) -> Result<()> {
+    const X: f64 = 0.3;
+    anyhow::ensure!(edits.len() >= 2, "pick at least two clips for a compilation");
+    let src = render::probe_size(&job.video_path()?, cancel).await?;
+    let size = |e: &ClipEdit| {
+        let (w, h, _) = render::frame_filter(src, e, Quality::Full);
+        (w, h)
+    };
+    anyhow::ensure!(edits.iter().all(|e| size(e) == size(&edits[0])), "all clips in a compilation need the same format (all 9:16 or all 16:9)");
+    let t = Transcript::load(job).ok();
+    let mut args: Vec<String> = Vec::new();
+    let mut parts = Vec::new();
+    for (i, e) in edits.iter().enumerate() {
+        let p = ClipEdit::dir(job, e.clip_id).join("part.mp4");
+        let label = format!("Part {}/{}", i + 1, edits.len());
+        let step = |stage: &str, f: f64| on(&format!("{label}: {stage}"), f);
+        render::render(job, e, t.as_ref(), s, Quality::Full, Burn { captions: true, avatar: true }, &p, cancel, &step).await?;
+        args.extend(["-i".into(), p.to_string_lossy().into_owned()]);
+        parts.push(p);
+    }
+    let mut g = Vec::new();
+    let (mut v, mut a, mut off) = ("0:v".to_string(), "0:a".to_string(), 0.0);
+    for i in 1..edits.len() {
+        off += (edits[i - 1].end - edits[i - 1].start) - X;
+        g.push(format!("[{v}][{i}:v]xfade=transition=fade:duration={X}:offset={off:.3}[v{i}]"));
+        g.push(format!("[{a}][{i}:a]acrossfade=d={X}[a{i}]"));
+        (v, a) = (format!("v{i}"), format!("a{i}"));
+    }
+    let total = edits.iter().map(|e| e.end - e.start).sum::<f64>() - X * (edits.len() - 1) as f64;
+    args.extend(["-filter_complex".into(), g.join(";"), "-map".into(), format!("[{v}]"), "-map".into(), format!("[{a}]")]);
+    args.extend(render::video_codec_args(Quality::Full, cancel).await.into_iter().map(String::from));
+    args.extend(["-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart"].map(String::from));
+    args.push(out.to_string_lossy().into());
+    let r = tools::ffmpeg(&args, total, "Joining clips", cancel, on).await;
+    for p in parts {
+        let _ = std::fs::remove_file(p);
+    }
+    r
 }
 
 const CAPCUT_README: &str = "CapCut kit (made by Clipper)
@@ -310,6 +386,13 @@ mod tests {
             text_overrides: Default::default(),
             caption: Default::default(),
             avatar: render::AvatarPlacement { enabled: true, pack: "default".into(), x: 0.5, y: 0.5, scale: 0.3 },
+            layout: "single".into(),
+            cam: Default::default(),
+            follow: Vec::new(),
+            title: String::new(),
+            zoom_punch: false,
+            music: String::new(),
+            music_volume: 0.25,
         };
         let x = fcp7_xml("t & co", &e, Path::new(r"D:\a b\video.mp4"), (1920, 1080), 60.0, (1080, 1920), Some(Path::new(r"D:\o\avatar_overlay.mov")));
         assert!(x.contains("<in>600</in><out>1500</out>"));

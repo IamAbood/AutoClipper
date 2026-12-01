@@ -42,7 +42,52 @@ pub struct ClipEdit {
     pub text_overrides: BTreeMap<String, String>,
     pub caption: CaptionStyle,
     pub avatar: AvatarPlacement,
+    /// "single" or "split" (9:16 with a facecam box on top, gameplay below).
+    #[serde(default = "single")]
+    pub layout: String,
+    /// Facecam area in the source for "split", as fractions of the source size.
+    #[serde(default)]
+    pub cam: Cam,
+    /// Auto-follow: [source time s, crop_x] keys; empty = fixed `crop_x`.
+    #[serde(default)]
+    pub follow: Vec<[f64; 2]>,
+    /// Hook text shown at the top for the whole clip ("" = none).
+    #[serde(default)]
+    pub title: String,
+    /// Quick zoom-in on the loudest hits.
+    #[serde(default)]
+    pub zoom_punch: bool,
+    /// Background music file ("" = none); ducked under speech.
+    #[serde(default)]
+    pub music: String,
+    #[serde(default = "music_volume")]
+    pub music_volume: f64,
 }
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct Cam {
+    pub x: f64,
+    pub y: f64,
+    /// Width as a fraction of the source width; height follows from the top panel's shape.
+    pub w: f64,
+}
+
+impl Default for Cam {
+    fn default() -> Self {
+        Cam { x: 0.72, y: 0.02, w: 0.26 }
+    }
+}
+
+fn single() -> String {
+    "single".into()
+}
+
+fn music_volume() -> f64 {
+    0.25
+}
+
+/// Share of the 9:16 frame used by the facecam in split layout.
+pub const SPLIT_TOP: f64 = 0.4;
 
 impl ClipEdit {
     pub fn dir(job: &Job, clip_id: usize) -> PathBuf {
@@ -69,7 +114,32 @@ impl ClipEdit {
                 y: s.avatar.y,
                 scale: s.avatar.scale,
             },
+            layout: single(),
+            cam: Cam::default(),
+            follow: Vec::new(),
+            title: String::new(),
+            zoom_punch: false,
+            music: String::new(),
+            music_volume: music_volume(),
         })
+    }
+
+    /// Crop position at a source time (follows the auto-follow path when set).
+    pub fn crop_at(&self, t: f64) -> f64 {
+        let f = &self.follow;
+        match f.iter().position(|k| k[0] > t) {
+            _ if f.is_empty() => self.crop_x,
+            Some(0) => f[0][1],
+            None => f[f.len() - 1][1],
+            Some(i) => {
+                let (a, b) = (f[i - 1], f[i]);
+                a[1] + (b[1] - a[1]) * (t - a[0]) / (b[0] - a[0]).max(1e-6)
+            }
+        }
+    }
+
+    pub fn is_split(&self) -> bool {
+        self.layout == "split"
     }
 
     /// Saved edit if present, else a fresh one from the candidate.
@@ -154,6 +224,94 @@ pub fn geometry(src: (u32, u32), aspect: &str, crop_x: f64, q: Quality) -> (u32,
     }
 }
 
+/// ffmpeg expression for the crop's x offset in px (`t` = seconds from clip start):
+/// a constant, or a piecewise-linear path when auto-follow is on.
+fn crop_x_expr(edit: &ClipEdit, span: f64) -> String {
+    if edit.follow.len() < 2 {
+        return format!("{}", (span * edit.crop_x.clamp(0.0, 1.0)).round());
+    }
+    let k: Vec<(f64, f64)> = edit.follow.iter().map(|k| (k[0] - edit.start, k[1].clamp(0.0, 1.0))).collect();
+    let mut e = format!("lt(t,{:.3})*{:.4}", k[0].0, k[0].1);
+    for w in k.windows(2) {
+        let ((a, xa), (b, xb)) = (w[0], w[1]);
+        if b > a {
+            e += &format!("+gte(t,{a:.3})*lt(t,{b:.3})*({xa:.4}+{:.6}*(t-({a:.3})))", (xb - xa) / (b - a));
+        }
+    }
+    let (tn, xn) = k[k.len() - 1];
+    e += &format!("+gte(t,{tn:.3})*{xn:.4}");
+    format!("'{span:.0}*({e})'")
+}
+
+/// Output size + video filter chain (crop/scale, split layout, auto-follow) for an edit.
+pub fn frame_filter(src: (u32, u32), edit: &ClipEdit, q: Quality) -> (u32, u32, String) {
+    let (sw, sh) = (src.0 as f64, src.1 as f64);
+    let half = if q == Quality::Proxy { 0.5 } else { 1.0 };
+    if edit.is_split() {
+        let (ow, oh) = (even(1080.0 * half), even(1920.0 * half));
+        let top = even(oh as f64 * SPLIT_TOP);
+        let bot = oh - top;
+        let cw = even((edit.cam.w * sw).clamp(16.0, sw));
+        let ch = even((cw as f64 * top as f64 / ow as f64).min(sh));
+        let cx = (edit.cam.x * sw).clamp(0.0, sw - cw as f64).round();
+        let cy = (edit.cam.y * sh).clamp(0.0, (sh - ch as f64).max(0.0)).round();
+        let r = ow as f64 / bot as f64;
+        let (gw, gh) = if sw / sh > r { (even(sh * r), sh as u32) } else { (sw as u32, even(sw / r)) };
+        let gy = ((sh - gh as f64) / 2.0).round();
+        let gx = crop_x_expr(edit, sw - gw as f64);
+        return (
+            ow,
+            oh,
+            format!("split[cam][game];[cam]crop={cw}:{ch}:{cx}:{cy},scale={ow}:{top}[top];[game]crop={gw}:{gh}:{gx}:{gy},scale={ow}:{bot}[bot];[top][bot]vstack"),
+        );
+    }
+    let (ow, oh, plain) = geometry(src, &edit.aspect, edit.crop_x, q);
+    if edit.aspect != "9:16" || edit.follow.len() < 2 {
+        return (ow, oh, plain);
+    }
+    let (cw, ch) = if sw / sh > 9.0 / 16.0 { (even(sh * 9.0 / 16.0), sh as u32) } else { (sw as u32, even(sw * 16.0 / 9.0)) };
+    let y = ((sh - ch as f64) / 2.0).round();
+    (ow, oh, format!("crop={cw}:{ch}:{}:{y},scale={ow}:{oh}", crop_x_expr(edit, sw - cw as f64)))
+}
+
+/// Clip-relative times of the loudest sudden hits (≥ 12 dB over the clip's median, ≥ 3 s apart, max 8).
+pub fn punches(env: &[f32], start: f64, end: f64) -> Vec<f64> {
+    let blk = audio::ENV_RATE / 4;
+    let a = (start.max(0.0) * audio::ENV_RATE as f64) as usize;
+    let b = ((end * audio::ENV_RATE as f64) as usize).min(env.len());
+    if b <= a + blk * 4 {
+        return Vec::new();
+    }
+    let lv: Vec<f32> = env[a..b].chunks(blk).map(|c| c.iter().copied().fold(f32::MIN, f32::max)).collect();
+    let mut sorted = lv.clone();
+    sorted.sort_by(f32::total_cmp);
+    let med = sorted[sorted.len() / 2];
+    let mut cand: Vec<(usize, f32)> = (1..lv.len()).filter(|&i| lv[i] > med + 12.0 && lv[i] - lv[i - 1] > 6.0).map(|i| (i, lv[i])).collect();
+    cand.sort_by(|x, y| y.1.total_cmp(&x.1));
+    let mut out: Vec<f64> = Vec::new();
+    for (i, _) in cand {
+        let t = i as f64 * 0.25;
+        if out.iter().all(|p| (p - t).abs() >= 3.0) {
+            out.push(t);
+            if out.len() == 8 {
+                break;
+            }
+        }
+    }
+    out.sort_by(f64::total_cmp);
+    out
+}
+
+/// Zoom filter: +15 % instantly at each hit, easing back over 0.5 s.
+fn zoom_filter(hits: &[f64], ow: u32, oh: u32) -> Option<String> {
+    if hits.is_empty() {
+        return None;
+    }
+    let z: Vec<String> = hits.iter().map(|p| format!("between(t,{p:.2},{e:.2})*(1-(t-{p:.2})/0.5)", e = p + 0.5)).collect();
+    let z = format!("(1+0.15*({}))", z.join("+"));
+    Some(format!("scale=w='2*trunc({ow}*{z}/2)':h='2*trunc({oh}*{z}/2)':eval=frame,crop={ow}:{oh}"))
+}
+
 /// NVENC availability, probed once per process.
 pub async fn has_nvenc(cancel: &Cancel) -> bool {
     static NVENC: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
@@ -174,7 +332,7 @@ pub async fn has_nvenc(cancel: &Cancel) -> bool {
         .await
 }
 
-async fn video_codec_args(q: Quality, cancel: &Cancel) -> Vec<&'static str> {
+pub(crate) async fn video_codec_args(q: Quality, cancel: &Cancel) -> Vec<&'static str> {
     let nv = has_nvenc(cancel).await;
     let mut v = match (nv, q) {
         (true, Quality::Full) => vec!["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "20", "-b:v", "0"],
@@ -259,26 +417,29 @@ pub async fn render(
 ) -> Result<()> {
     let video = job.video_path()?;
     let src = probe_size(&video, cancel).await?;
-    let (ow, oh, geo) = geometry(src, &edit.aspect, edit.crop_x, q);
+    let (ow, oh, mut geo) = frame_filter(src, edit, q);
     let dur = (edit.end - edit.start).max(0.1);
     let clip_dir = ClipEdit::dir(job, edit.clip_id);
     std::fs::create_dir_all(&clip_dir)?;
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    if edit.zoom_punch || (burn.avatar && edit.avatar.enabled) {
+        audio::ensure_audio(job, cancel, on).await?;
+    }
+    if edit.zoom_punch {
+        if let Some(z) = zoom_filter(&punches(&audio::ensure_envelope(job)?, edit.start, edit.end), ow, oh) {
+            geo = format!("{geo},{z}");
+        }
+    }
 
-    let words = edit.words(transcript);
-    let use_caps = burn.captions && edit.captions && !words.is_empty();
+    let words = if edit.captions { edit.words(transcript) } else { Vec::new() };
+    let use_caps = burn.captions && (!words.is_empty() || !edit.title.trim().is_empty());
     if use_caps {
         captions::ensure_fonts()?;
-        std::fs::write(clip_dir.join("captions.ass"), captions::build_ass(&words, &edit.caption, ow, oh))?;
+        std::fs::write(clip_dir.join("captions.ass"), captions::build_ass(&words, &edit.caption, ow, oh, &edit.title))?;
     }
-    let feed = if burn.avatar && edit.avatar.enabled {
-        audio::ensure_audio(job, cancel, on).await?;
-        Some(avatar_feed(job, edit, s, ow, oh, false)?)
-    } else {
-        None
-    };
+    let feed = if burn.avatar && edit.avatar.enabled { Some(avatar_feed(job, edit, s, ow, oh, false)?) } else { None };
 
     // Filter graph. Paths are relative to the job folder (cwd), avoiding filter-escaping of drive colons.
     let mut graph = format!("[0:v]fps={FPS},{geo},setsar=1[v0]");
@@ -298,7 +459,20 @@ pub async fn render(
         args.push(format!("{}x{}", f.w, f.h));
         args.extend(["-r".into(), FPS.to_string(), "-i".into(), "pipe:0".into()]);
     }
-    args.extend(["-filter_complex".into(), graph, "-map".into(), format!("[{last}]"), "-map".into(), "0:a?".into()]);
+    let mut audio_map = "0:a?".to_string();
+    let music = edit.music.trim();
+    if !music.is_empty() {
+        anyhow::ensure!(Path::new(music).is_file(), "music file not found: {music}");
+        let m = if feed.is_some() { 2 } else { 1 };
+        args.extend(["-stream_loop".into(), "-1".into(), "-i".into(), music.into()]);
+        // Music ducks whenever the video's own audio is loud (speech), then mixes underneath.
+        graph += &format!(
+            ";[0:a]asplit[a1][a2];[{m}:a]volume={:.3}[m];[m][a1]sidechaincompress=threshold=0.03:ratio=12:attack=15:release=400[duck];[a2][duck]amix=inputs=2:duration=first:normalize=0[aout]",
+            edit.music_volume.clamp(0.0, 2.0)
+        );
+        audio_map = "[aout]".into();
+    }
+    args.extend(["-filter_complex".into(), graph, "-map".into(), format!("[{last}]"), "-map".into(), audio_map]);
     args.extend(video_codec_args(q, cancel).await.into_iter().map(String::from));
     args.extend(["-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", "-t"].map(String::from));
     args.push(format!("{dur:.3}"));
@@ -328,7 +502,7 @@ pub async fn caption_sample(words: &[Word], style: &CaptionStyle, out_png: &Path
     let fonts = captions::ensure_fonts()?;
     let dir = fonts.parent().context("fonts dir")?.join("tmp");
     std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join("sample.ass"), captions::build_ass(words, style, 1080, 1920))?;
+    std::fs::write(dir.join("sample.ass"), captions::build_ass(words, style, 1080, 1920, ""))?;
     let t = words.first().map_or(0.0, |w| (w.start + w.end) / 2.0);
     let args: Vec<String> = vec![
         "-f".into(), "lavfi".into(), "-i".into(), "color=c=0x303040:s=1080x1920:d=5".into(),
@@ -376,11 +550,42 @@ mod tests {
             text_overrides: BTreeMap::new(),
             caption: CaptionStyle::default(),
             avatar: AvatarPlacement { enabled: true, pack: "default".into(), x: 0.5, y: 0.5, scale: 0.3 },
+            layout: single(),
+            cam: Cam::default(),
+            follow: Vec::new(),
+            title: String::new(),
+            zoom_punch: false,
+            music: String::new(),
+            music_volume: 0.25,
         };
         e.text_overrides.insert("10200".into(), "the".into());
         e.text_overrides.insert("10600".into(), "".into());
         let w = e.words(Some(&t));
         assert_eq!(w.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["the", "cat"]);
         assert!((w[0].start - 0.2).abs() < 1e-9);
+
+        // Split layout: facecam panel on top, gameplay below, same output size.
+        e.layout = "split".into();
+        let (w, h, f) = frame_filter((1920, 1080), &e, Quality::Full);
+        assert_eq!((w, h), (1080, 1920));
+        assert!(f.contains("scale=1080:768[top]") && f.contains("scale=1080:1152[bot]") && f.ends_with("vstack"), "{f}");
+
+        // Auto-follow: crop moves between keys.
+        e.layout = single();
+        e.follow = vec![[10.0, 0.0], [12.0, 1.0]];
+        assert!((e.crop_at(11.0) - 0.5).abs() < 1e-9 && e.crop_at(5.0) == 0.0 && e.crop_at(99.0) == 1.0);
+        let (_, _, f) = frame_filter((1920, 1080), &e, Quality::Full);
+        assert!(f.contains("crop=608:1080:'1312*(lt(t,0.000)*0.0000+gte(t,0.000)*lt(t,2.000)*"), "{f}");
+    }
+
+    #[test]
+    fn punches_pick_sudden_loud_hits() {
+        let mut env = vec![-40f32; 3000]; // 30 s
+        env[500..520].fill(-5.0); // hit at 5 s
+        env[530..540].fill(-5.0); // same hit, too close
+        env[2000..2030].fill(-8.0); // hit at 20 s
+        assert_eq!(punches(&env, 0.0, 30.0), vec![5.0, 20.0]);
+        assert_eq!(punches(&env, 10.0, 30.0), vec![10.0]);
+        assert!(zoom_filter(&[1.0], 1080, 1920).unwrap().starts_with("scale=w='2*trunc(1080*(1+0.15*(between(t,1.00,1.50)"));
     }
 }

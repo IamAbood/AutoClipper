@@ -18,6 +18,7 @@
   let showPreview = $state(false);
   let previewStamp = $state(0);
   let savedNote = $state('');
+  let platform = $state('');
 
   let video = $state<HTMLVideoElement>();
   let t = $state(0);
@@ -25,6 +26,14 @@
   let vw = $state(16);
   let vh = $state(9);
   let imgRatio = $state(1);
+
+  const SPLIT_TOP = 0.4;
+  // Safe areas: where each app's buttons/labels cover the video (fractions of the frame).
+  const PLATFORMS: Record<string, { name: string; max: number; cap: number; top: number; bottom: number; right: number }> = {
+    tiktok: { name: 'TikTok', max: 600, cap: 0.62, top: 0.1, bottom: 0.22, right: 0.14 },
+    shorts: { name: 'YouTube Shorts', max: 180, cap: 0.65, top: 0.08, bottom: 0.2, right: 0.13 },
+    reels: { name: 'Instagram Reels', max: 180, cap: 0.62, top: 0.1, bottom: 0.24, right: 0.12 },
+  };
 
   function apply(p: any) {
     words = p.words;
@@ -98,14 +107,27 @@
   }
 
   // ---- frame geometry (mirrors the renderer) ----
-  const portrait = $derived(edit?.aspect === '9:16');
+  const clamp = (v: number, a: number, b: number) => Math.min(Math.max(v, a), b);
+  /** Crop position at source time s: the auto-follow path when set, else the fixed crop. */
+  function cropAt(s: number) {
+    const f = edit.follow as [number, number][];
+    if (!f?.length) return edit.crop_x;
+    const i = f.findIndex((k) => k[0] > s);
+    if (i === 0) return f[0][1];
+    if (i < 0) return f[f.length - 1][1];
+    const [a, b] = [f[i - 1], f[i]];
+    return a[1] + ((b[1] - a[1]) * (s - a[0])) / Math.max(b[0] - a[0], 1e-6);
+  }
+  const split = $derived(edit?.layout === 'split');
+  const portrait = $derived(edit?.aspect === '9:16' || split);
   const frameH = $derived(portrait ? 600 : 420);
   const frameW = $derived(portrait ? (frameH * 9) / 16 : (frameH * vw) / vh);
+  const cropNow = $derived(edit ? cropAt(t) : 0.5);
   const vid = $derived.by(() => {
     if (!portrait) return { w: frameW, h: frameH, left: 0, top: 0 };
     if (vw / vh > 9 / 16) {
       const w = (frameH * vw) / vh;
-      return { w, h: frameH, left: -edit.crop_x * (w - frameW), top: 0 };
+      return { w, h: frameH, left: -cropNow * (w - frameW), top: 0 };
     }
     const h = (frameW * vh) / vw;
     return { w: frameW, h, left: 0, top: -(h - frameH) / 2 };
@@ -118,7 +140,60 @@
     const top = Math.min(Math.max(edit.avatar.y * frameH - h / 2, 0), Math.max(frameH - h, 0));
     return { w, h, left, top };
   });
-  const clamp = (v: number, a: number, b: number) => Math.min(Math.max(v, a), b);
+
+  // ---- split layout: drawn on canvases from the (hidden) video ----
+  let cv = $state<HTMLCanvasElement>();
+  let camCv = $state<HTMLCanvasElement>();
+  const CAM_W = 320;
+  function camRect(sw: number, sh: number, top: number, fw: number) {
+    const cw = clamp(edit.cam.w * sw, 16, sw);
+    const ch = Math.min((cw * top) / fw, sh);
+    return { x: clamp(edit.cam.x * sw, 0, sw - cw), y: clamp(edit.cam.y * sh, 0, Math.max(sh - ch, 0)), w: cw, h: ch };
+  }
+  function drawSplit() {
+    if (!video || !video.videoWidth) return;
+    const sw = video.videoWidth, sh = video.videoHeight;
+    const top = Math.round(frameH * SPLIT_TOP), bot = frameH - top;
+    const cam = camRect(sw, sh, top, frameW);
+    const c = cv?.getContext('2d');
+    if (c) {
+      c.drawImage(video, cam.x, cam.y, cam.w, cam.h, 0, 0, frameW, top);
+      const r = frameW / bot;
+      const [gw, gh] = sw / sh > r ? [sh * r, sh] : [sw, sw / r];
+      c.drawImage(video, (sw - gw) * cropAt(video.currentTime), (sh - gh) / 2, gw, gh, 0, top, frameW, bot);
+    }
+    const k = camCv?.getContext('2d');
+    if (k && camCv) {
+      const s = CAM_W / sw;
+      k.drawImage(video, 0, 0, camCv.width, camCv.height);
+      k.strokeStyle = '#ffd400';
+      k.lineWidth = 2;
+      k.strokeRect(cam.x * s, cam.y * s, cam.w * s, cam.h * s);
+      k.fillStyle = '#ffd400';
+      k.fillRect((cam.x + cam.w) * s - 7, (cam.y + cam.h) * s - 7, 10, 10);
+    }
+  }
+  $effect(() => {
+    if (!split) return;
+    let alive = true;
+    const loop = () => { if (!alive) return; drawSplit(); requestAnimationFrame(loop); };
+    loop();
+    return () => { alive = false; };
+  });
+  function camDrag(e: PointerEvent) {
+    if (!video?.videoWidth) return;
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const s = CAM_W / video.videoWidth;
+    const top = Math.round(frameH * SPLIT_TOP);
+    const cam = camRect(video.videoWidth, video.videoHeight, top, frameW);
+    const px = (e.clientX - r.left) / s, py = (e.clientY - r.top) / s;
+    const onHandle = Math.abs(px - (cam.x + cam.w)) < 14 / s && Math.abs(py - (cam.y + cam.h)) < 14 / s;
+    const { x: x0, y: y0, w: w0 } = edit.cam;
+    drag(e, (dx, dy) => {
+      if (onHandle) edit.cam.w = clamp(w0 + dx / s / video!.videoWidth, 0.05, 1);
+      else { edit.cam.x = clamp(x0 + dx / s / video!.videoWidth, 0, 1); edit.cam.y = clamp(y0 + dy / s / video!.videoHeight, 0, 1); }
+    });
+  }
 
   function drag(e: PointerEvent, move: (dx: number, dy: number) => void) {
     e.preventDefault();
@@ -132,8 +207,11 @@
     el.addEventListener('pointerup', onUp);
   }
   function dragCrop(e: PointerEvent) {
-    if (!portrait || vid.w <= frameW) return;
-    const c0 = edit.crop_x, span = vid.w - frameW;
+    if (!portrait) return;
+    const span = split ? frameW * 2 : vid.w - frameW;
+    if (span <= 0) return;
+    edit.follow = []; // dragging takes over from auto-follow
+    const c0 = edit.crop_x;
     drag(e, (dx) => (edit.crop_x = clamp(c0 - dx / span, 0, 1)));
   }
   function dragAvatar(e: PointerEvent) {
@@ -167,6 +245,7 @@
     return null;
   });
   const capSize = $derived(edit ? (edit.caption.size * Math.min(frameW, frameH)) / 1080 : 20);
+  const isNow = (w: any, l: any[]) => t >= w.start && (w === l[l.length - 1] || t < l[l.indexOf(w) + 1].start);
 
   // ---- timeline ----
   let track = $state<HTMLDivElement>();
@@ -205,6 +284,38 @@
     else edit.text_overrides[w.key] = text;
   }
 
+  // ---- format helpers ----
+  function setLayout(l: string) {
+    edit.layout = l;
+    if (l === 'split') edit.aspect = '9:16';
+  }
+  function usePlatform(key: string) {
+    platform = key;
+    if (!key) return;
+    const p = PLATFORMS[key];
+    edit.aspect = '9:16';
+    edit.end = Math.min(edit.end, edit.start + p.max);
+    edit.caption.position = p.cap;
+    edit.avatar.x = Math.min(edit.avatar.x, 1 - p.right - edit.avatar.scale * 0.3);
+    edit.avatar.y = Math.min(edit.avatar.y, 1 - p.bottom - edit.avatar.scale * 0.5);
+  }
+  const safe = $derived(platform ? PLATFORMS[platform] : null);
+
+  async function autoFollow() {
+    error = null;
+    try {
+      edit.follow = await task<any>('follow_clip', { edit: JSON.parse(JSON.stringify(edit)) }, (p) => (progress = p));
+      if (!edit.follow.length) error = { message: 'Nothing to follow: the whole picture already fits this format.', detail: null } as any;
+    } catch (e) {
+      error = toError(e);
+    }
+    progress = null;
+  }
+  async function pickMusic() {
+    const f = await open({ filters: [{ name: 'Music', extensions: ['mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac', 'opus'] }] });
+    if (f) edit.music = f as string;
+  }
+
   // ---- actions ----
   async function renderPreview() {
     error = null;
@@ -231,7 +342,7 @@
     if (!dir) return;
     error = null;
     try {
-      const r = await task<any>('export_clips', { jobId, clipIds: [clipId], outDir: dir, formats: { mp4: true, srt: true, clipproj: true, fcpxml: false, capcut: false } }, (p) => (progress = p));
+      const r = await task<any>('export_clips', { jobId, clipIds: [clipId], outDir: dir, formats: { mp4: true, srt: true, clipproj: true, fcpxml: false, capcut: false, thumbnail: true } }, (p) => (progress = p));
       call('reveal', { path: r.dir });
     } catch (e) {
       error = toError(e);
@@ -262,11 +373,17 @@
       <div role="presentation" class="frame" style="width:{frameW}px;height:{frameH}px" onpointerdown={dragCrop} class:croppable={portrait}>
         <!-- svelte-ignore a11y_media_has_caption -->
         <video bind:this={video} src={fileUrl(videoPath)} onloadedmetadata={onMeta} onseeked={() => (t = video!.currentTime)}
-          style="width:{vid.w}px;height:{vid.h}px;left:{vid.left}px;top:{vid.top}px" preload="auto"></video>
+          style="width:{vid.w}px;height:{vid.h}px;left:{vid.left}px;top:{vid.top}px;opacity:{split ? 0 : 1}" preload="auto"></video>
+        {#if split}<canvas bind:this={cv} width={frameW} height={frameH} class="splitcv"></canvas>{/if}
+        {#if edit.title.trim()}
+          <div class="title" dir="auto" style="font-size:{capSize * 0.85}px">{edit.title}</div>
+        {/if}
         {#if edit.captions && lineNow}
-          <div class="caption" dir="auto" style="top:{edit.caption.position * frameH}px;font-size:{capSize}px;color:{edit.caption.color};--o:{edit.caption.outline}">
+          <div class="caption" class:boxed={edit.caption.animation === 'box'} dir="auto"
+            style="top:{edit.caption.position * frameH}px;font-size:{capSize}px;color:{edit.caption.color};--o:{edit.caption.outline}">
             {#each lineNow as w}
-              <span style={t >= w.start && (w === lineNow[lineNow.length - 1] || t < lineNow[lineNow.indexOf(w) + 1].start) ? `color:${edit.caption.highlight}` : ''}>{w.text}</span>{' '}
+              <span class:pop={isNow(w, lineNow) && (edit.caption.animation === 'pop' || edit.caption.animation === 'bounce')}
+                style={isNow(w, lineNow) ? `color:${edit.caption.highlight}` : ''}>{w.text}</span>{#if w.emoji}{' '}{w.emoji}{/if}{' '}
             {/each}
           </div>
         {/if}
@@ -276,8 +393,13 @@
             <div role="presentation" class="handle" onpointerdown={resizeAvatar}></div>
           </div>
         {/if}
+        {#if safe}
+          <div class="unsafe" style="left:0;right:0;top:0;height:{safe.top * 100}%"></div>
+          <div class="unsafe" style="left:0;right:0;bottom:0;height:{safe.bottom * 100}%"></div>
+          <div class="unsafe" style="right:0;top:{safe.top * 100}%;bottom:{safe.bottom * 100}%;width:{safe.right * 100}%"></div>
+        {/if}
       </div>
-      {#if portrait}<span class="small muted">Drag the picture sideways to move the 9:16 crop. Drag the character to move it; corner to resize.</span>{/if}
+      {#if portrait}<span class="small muted">Drag the picture sideways to move the crop{split ? ' (gameplay part)' : ''}. Drag the character to move it; corner to resize.{safe ? ' Red areas get covered by ' + safe.name + ' buttons.' : ''}</span>{/if}
 
       <div class="row">
         <button onclick={togglePlay} style="width:80px">{playing ? 'Pause' : 'Play'}</button>
@@ -304,15 +426,55 @@
       <section class="panel col">
         <h3>Format</h3>
         <div class="row">
-          <label><input type="radio" bind:group={edit.aspect} value="9:16" /> 9:16 vertical</label>
-          <label><input type="radio" bind:group={edit.aspect} value="16:9" /> 16:9 original</label>
+          <label><input type="radio" checked={edit.layout !== 'split' && edit.aspect === '9:16'} onchange={() => { setLayout('single'); edit.aspect = '9:16'; }} /> 9:16 vertical</label>
+          <label><input type="radio" checked={split} onchange={() => setLayout('split')} /> 9:16 split (facecam + game)</label>
+          <label><input type="radio" checked={edit.layout !== 'split' && edit.aspect === '16:9'} onchange={() => { setLayout('single'); edit.aspect = '16:9'; }} /> 16:9 original</label>
         </div>
+        {#if split}
+          <span class="small muted">Drag the yellow box onto the facecam; drag its corner to resize. It fills the top {SPLIT_TOP * 100}% of the clip.</span>
+          <canvas bind:this={camCv} class="campick" width={CAM_W} height={Math.round((CAM_W * vh) / vw)} onpointerdown={camDrag}></canvas>
+        {/if}
+        {#if portrait}
+          <div class="row">
+            <button onclick={autoFollow} disabled={!!progress}>Auto-follow action</button>
+            {#if edit.follow.length}<span class="tag">following</span><button class="link small" onclick={() => (edit.follow = [])}>Stop following</button>{/if}
+          </div>
+          <div class="row">
+            <span class="small">Platform</span>
+            <select value={platform} onchange={(e) => usePlatform((e.currentTarget as HTMLSelectElement).value)}>
+              <option value="">None</option>
+              {#each Object.entries(PLATFORMS) as [k, p]}<option value={k}>{p.name}</option>{/each}
+            </select>
+            {#if safe}<span class="small muted">max {safe.max / 60} min</span>{/if}
+          </div>
+        {/if}
         <div class="row">
           <label><input type="checkbox" bind:checked={edit.captions} /> Captions</label>
+          <label><input type="checkbox" bind:checked={edit.zoom_punch} /> Zoom on loud hits</label>
           <label><input type="checkbox" bind:checked={edit.avatar.enabled} /> Character</label>
           <select bind:value={edit.avatar.pack} disabled={!edit.avatar.enabled}>
             {#each packs as p}<option value={p}>{p}</option>{/each}
           </select>
+        </div>
+        <label class="row">Hook text <input class="grow" dir="auto" bind:value={edit.title} placeholder="Shown at the top, e.g. “He did NOT expect that”" /></label>
+        <div class="row">
+          <label>Caption style
+            <select bind:value={edit.caption.animation}>
+              <option value="none">Classic</option><option value="pop">Pop</option><option value="bounce">Bounce</option><option value="box">Boxed</option>
+            </select>
+          </label>
+          <label><input type="checkbox" bind:checked={edit.caption.emoji} /> Emoji on keywords</label>
+        </div>
+        <div class="row">
+          <span class="small">Music</span>
+          {#if edit.music}
+            <span class="small grow ellipsis" title={edit.music}>{edit.music.split(/[\\/]/).pop()}</span>
+            <input type="range" min="0" max="1" step="0.05" bind:value={edit.music_volume} title="Music volume" style="width:90px" />
+            <button class="link small" onclick={() => (edit.music = '')}>Remove</button>
+          {:else}
+            <button onclick={pickMusic}>Add music…</button>
+            <span class="small muted">quieter while people talk</span>
+          {/if}
         </div>
       </section>
 
@@ -359,11 +521,22 @@
   .frame { position: relative; overflow: hidden; background: #000; border-radius: 6px; user-select: none; }
   .frame.croppable { cursor: ew-resize; }
   .frame video { position: absolute; pointer-events: none; }
+  .splitcv { position: absolute; inset: 0; pointer-events: none; }
+  .campick { width: 320px; border-radius: 4px; cursor: move; background: #000; }
   .caption {
     position: absolute; left: 4%; right: 4%; transform: translateY(-50%); text-align: center; font-weight: 700;
     font-family: "Noto Sans", "Noto Sans Arabic", "Segoe UI", sans-serif; pointer-events: none; line-height: 1.15;
     text-shadow: 0 0 3px var(--o), 0 0 3px var(--o), 0 0 3px var(--o), 0 0 3px var(--o);
   }
+  .caption.boxed { text-shadow: none; }
+  .caption.boxed span { background: var(--o); padding: 0 .15em; }
+  .caption .pop { display: inline-block; transform: scale(1.15); }
+  .title {
+    position: absolute; left: 6%; right: 6%; top: 12%; transform: translateY(-50%); text-align: center; font-weight: 700;
+    color: #fff; background: rgba(0,0,0,.85); padding: .15em .3em; border-radius: 4px; pointer-events: none;
+    font-family: "Noto Sans", "Noto Sans Arabic", "Segoe UI", sans-serif;
+  }
+  .unsafe { position: absolute; background: rgba(255, 60, 60, .22); pointer-events: none; }
   .avatar { position: absolute; cursor: move; outline: 1px dashed rgba(255,255,255,.5); }
   .avatar img { width: 100%; height: 100%; pointer-events: none; }
   .avatar .handle { position: absolute; right: -6px; bottom: -6px; width: 14px; height: 14px; background: var(--accent); border-radius: 3px; cursor: nwse-resize; }
@@ -372,6 +545,7 @@
   .timeline .h { position: absolute; top: -4px; bottom: -4px; width: 12px; margin-left: -6px; background: var(--accent); border-radius: 4px; cursor: ew-resize; }
   .timeline .ph { position: absolute; top: 0; bottom: 0; width: 2px; background: #fff; pointer-events: none; }
   .side { min-width: 360px; }
+  .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 180px; }
   .words { display: flex; flex-wrap: wrap; gap: 6px; max-height: 340px; overflow: auto; }
   .word { display: inline-flex; flex-direction: column; gap: 1px; }
   .word input { padding: 3px 5px; }

@@ -17,18 +17,20 @@ pub struct Signals {
     pub keywords: Option<Vec<f64>>,
     pub heatmap: Option<Vec<f64>>,
     pub speech_rate: Option<Vec<f64>>,
+    pub reactions: Option<Vec<f64>>,
     /// Signal name → why it's missing (absent input or error). Missing signals are skipped.
     pub missing: Vec<(String, String)>,
 }
 
 impl Signals {
-    pub fn named(&self) -> [(&'static str, Option<&Vec<f64>>); 5] {
+    pub fn named(&self) -> [(&'static str, Option<&Vec<f64>>); 6] {
         [
             ("loudness", self.loudness.as_ref()),
             ("chat", self.chat.as_ref()),
             ("keywords", self.keywords.as_ref()),
             ("heatmap", self.heatmap.as_ref()),
             ("speech_rate", self.speech_rate.as_ref()),
+            ("reactions", self.reactions.as_ref()),
         ]
     }
 }
@@ -194,6 +196,99 @@ pub fn speech_rate_signal(words: &[Word], env: &[f32], len: usize) -> Vec<f64> {
     zscore(&rate.iter().zip(&loud).map(|(r, l)| r * (1.0 + l.max(0.0) / 6.0)).collect::<Vec<_>>())
 }
 
+/// f. Audio reactions from the 10 ms envelope alone: sudden loud after silence, sustained
+/// screaming, and laughter (fast regular loudness pulses). Rough heuristics, no ML.
+pub fn reactions_signal(env: &[f32], len: usize) -> Vec<f64> {
+    let mut per_sec = vec![0.0; len];
+    if env.len() < ENV_RATE * 2 {
+        return per_sec;
+    }
+    let mut sorted: Vec<f32> = env.iter().step_by(7).copied().collect();
+    sorted.sort_by(f32::total_cmp);
+    let pct = |p: f64| sorted[((sorted.len() - 1) as f64 * p) as usize];
+    let (floor, loud) = (pct(0.2), pct(0.95));
+    let mut add = |i: usize, w: f64| {
+        if let Some(s) = per_sec.get_mut(i / ENV_RATE) {
+            *s += w;
+        }
+    };
+    // Silence (1.5 s near the floor) broken by something much louder.
+    let quiet = 150;
+    let mut i = quiet;
+    while i < env.len() {
+        if env[i] > floor + 25.0 && env[i - quiet..i].iter().all(|&d| d < floor + 8.0) {
+            add(i, 2.0);
+            i += quiet;
+        } else {
+            i += 1;
+        }
+    }
+    // Screams: ≥ 0.5 s continuously above the 95th percentile.
+    let mut run = 0;
+    for (i, &d) in env.iter().enumerate() {
+        run = if d > loud { run + 1 } else { 0 };
+        if run == 50 {
+            add(i, 1.0);
+        }
+    }
+    // Laughter: ≥ 5 loudness pulses in 2 s, 0.12–0.35 s apart, roughly evenly spaced.
+    let peaks: Vec<usize> = (10..env.len() - 1)
+        .filter(|&i| {
+            let d = env[i];
+            d >= env[i - 1] && d > env[i + 1] && d > floor + 15.0 && d - env[i - 10..i].iter().copied().fold(f32::MAX, f32::min) > 6.0
+        })
+        .collect();
+    let mut sec = 0;
+    while sec * ENV_RATE < env.len() {
+        let (a, b) = (sec * ENV_RATE, (sec + 2) * ENV_RATE);
+        let p: Vec<usize> = peaks.iter().copied().filter(|&x| x >= a && x < b).collect();
+        let gaps: Vec<f64> = p.windows(2).map(|w| (w[1] - w[0]) as f64 / ENV_RATE as f64).filter(|g| (0.12..=0.35).contains(g)).collect();
+        if gaps.len() >= 4 {
+            let m = gaps.iter().sum::<f64>() / gaps.len() as f64;
+            let cv = (gaps.iter().map(|g| (g - m).powi(2)).sum::<f64>() / gaps.len() as f64).sqrt() / m;
+            if cv < 0.35 {
+                add(a, 1.5);
+                add(a + ENV_RATE, 1.5);
+            }
+        }
+        sec += 1;
+    }
+    zscore(&smooth(&per_sec, 1))
+}
+
+/// Mood of a stretch of chat/speech: "funny", "hype" or "shocking" (most hits wins, needs ≥ 3).
+pub fn mood(chat: &[ChatMsg], words: &[Word], start: f64, end: f64) -> Option<&'static str> {
+    const MOODS: [(&str, &[&str]); 3] = [
+        ("funny", &["lul", "kekw", "omegalul", "lmao*", "lol", "icant", "haha*", "هههه*", "facewithtearsofjoy", "rollingonthefloorlaughing", "skull"]),
+        ("hype", &["w", "pog*", "fire", "gg", "hype", "letsgo", "ez", "clap", "goat"]),
+        ("shocking", &["monkas", "wtf", "omg", "noway", "facescreaminginfear", "flushedface", "مستحيل"]),
+    ];
+    let mut tokens: Vec<String> = chat
+        .iter()
+        .filter(|(t, _)| (start..=end).contains(t))
+        .flat_map(|(_, m)| m.split_whitespace().map(normalize).collect::<Vec<_>>())
+        .collect();
+    // A word said on stream counts like three chat messages.
+    for w in words.iter().filter(|w| w.start >= start && w.end <= end) {
+        tokens.extend(std::iter::repeat_n(normalize(&w.text), 3));
+    }
+    MOODS
+        .iter()
+        .map(|(name, kws)| {
+            let n = tokens
+                .iter()
+                .filter(|t| kws.iter().any(|k| match k.strip_suffix('*') {
+                    Some(p) => t.starts_with(p),
+                    None => t.as_str() == *k,
+                }))
+                .count();
+            (n, *name)
+        })
+        .filter(|(n, _)| *n >= 3)
+        .max_by_key(|(n, _)| *n)
+        .map(|(_, name)| name)
+}
+
 // ---------- chat parsing ----------
 
 /// yt-dlp live_chat.json: one JSON object per line.
@@ -292,6 +387,7 @@ pub fn compute(
             _ => None,
         }),
     );
+    s.reactions = take(m, "reactions", Ok(env.map(|e| reactions_signal(e, len))));
     s
 }
 
@@ -316,6 +412,31 @@ mod tests {
         assert_eq!(parse_youtube_chat(yt), vec![(12.5, "so funny  LUL".to_string())]);
         let tw: Value = serde_json::from_str(r#"{"comments":[{"content_offset_seconds":3.0,"message":{"body":"KEKW"}}]}"#).unwrap();
         assert_eq!(parse_twitch_chat(&tw), vec![(3.0, "KEKW".to_string())]);
+    }
+
+    #[test]
+    fn reactions_find_silence_break_and_laughter() {
+        let mut env = vec![-60f32; 60 * ENV_RATE];
+        for d in &mut env[10 * ENV_RATE..10 * ENV_RATE + 30] {
+            *d = -10.0; // bang after silence at 10 s
+        }
+        for k in 0..12 {
+            let i = 40 * ENV_RATE + k * 22; // pulses every 0.22 s at 40 s
+            env[i..i + 8].fill(-20.0);
+        }
+        let s = reactions_signal(&env, 60);
+        assert!(s[10] > s[25] + 0.5, "bang {}", s[10]);
+        assert!(s[40] > 1.0, "laugh {}", s[40]);
+        assert!(s[25] < 0.5);
+    }
+
+    #[test]
+    fn mood_counts_chat_and_speech() {
+        let chat: Vec<ChatMsg> = vec![(1.0, "KEKW".into()), (2.0, "LUL LUL".into()), (3.0, "Pog".into()), (50.0, "KEKW".into())];
+        assert_eq!(mood(&chat, &[], 0.0, 10.0), Some("funny"));
+        assert_eq!(mood(&chat, &[], 0.0, 1.5), None);
+        let words = [Word { start: 1.0, end: 1.5, text: "WTF".into() }];
+        assert_eq!(mood(&[], &words, 0.0, 10.0), Some("shocking"));
     }
 
     #[test]

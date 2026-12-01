@@ -108,21 +108,85 @@
     probeProgress = null;
   }
 
-  async function start() {
-    error = null;
-    try {
-      const id = await task<string>('start_job', { url: url.trim(), count, language }, (p) => (jobProgress = p));
-      jobProgress = null;
-      url = '';
-      info = null;
-      await refresh();
-      view = { name: 'job', id };
-    } catch (e) {
-      error = toError(e);
+  // ---- queue: links and local files processed one after another ----
+  type Item = { src: string; status: 'waiting' | 'running' | 'done' | 'failed'; id?: string; error?: string; open?: boolean };
+  let queue = $state<Item[]>([]);
+  let bulk = $state('');
+  let showBulk = $state(false);
+  let running = false;
+
+  function enqueue(srcs: string[], openWhenDone = false) {
+    for (const s of srcs.map((x) => x.trim()).filter(Boolean)) {
+      if (!queue.some((q) => q.src === s && q.status !== 'failed')) queue.push({ src: s, status: 'waiting', open: openWhenDone });
+    }
+    runQueue();
+  }
+
+  async function runQueue() {
+    if (running) return;
+    running = true;
+    for (let it = queue.find((q) => q.status === 'waiting'); it; it = queue.find((q) => q.status === 'waiting')) {
+      it.status = 'running';
+      let stage = '';
+      try {
+        it.id = await task<string>('start_job', { url: it.src, count, language }, (p) => {
+          jobProgress = p;
+          // Refresh the job list as stages change so rough picks can be opened early.
+          if (p.stage !== stage) { stage = p.stage; call<any[]>('list_jobs').then((j) => (jobs = j)); }
+        });
+        it.status = 'done';
+        if (it.open && view.name === 'home' && queue.every((q) => q.status !== 'waiting')) view = { name: 'job', id: it.id! };
+      } catch (e) {
+        it.status = 'failed';
+        it.error = toError(e).message;
+      }
       jobProgress = null;
       await refresh();
     }
+    running = false;
   }
+
+  function start() {
+    enqueue([url], true);
+    url = '';
+    info = null;
+  }
+
+  async function openFile() {
+    const f = await open({ multiple: true, filters: [{ name: 'Video', extensions: ['mp4', 'mkv', 'mov', 'webm', 'flv', 'avi', 'ts', 'm4v'] }] });
+    if (f) enqueue(Array.isArray(f) ? f : [f as string]);
+  }
+
+  // ---- watched channels: checked on start and every 30 minutes ----
+  let watchUrl = $state('');
+  let watchProgress = $state<Progress | null>(null);
+  async function addWatch() {
+    error = null;
+    try {
+      settings.watch = await task('watch_add', { url: watchUrl.trim() }, (p) => (watchProgress = p));
+      watchUrl = '';
+    } catch (e) {
+      error = toError(e);
+    }
+    watchProgress = null;
+  }
+  async function removeWatch(u: string) {
+    settings.watch = await call('watch_remove', { url: u });
+  }
+  async function checkWatched() {
+    try {
+      const fresh = await task<string[]>('check_watched', {}, () => {});
+      if (fresh.length) enqueue(fresh);
+    } catch (e) {
+      console.warn('watch check failed', e);
+    }
+  }
+  let watchTimer: any;
+  $effect(() => {
+    if (!status?.ready || watchTimer) return;
+    checkWatched();
+    watchTimer = setInterval(checkWatched, 30 * 60 * 1000);
+  });
 
   async function openProject() {
     error = null;
@@ -136,7 +200,7 @@
     }
   }
 
-  const busy = $derived(!!(probeProgress || jobProgress));
+  const busy = $derived(!!probeProgress);
 </script>
 
 <header class="row">
@@ -216,7 +280,15 @@
         <input class="grow" placeholder="Paste a YouTube, Twitch, Kick… link" bind:value={url}
           onkeydown={(e) => e.key === 'Enter' && url.trim() && !busy && check()} disabled={busy} />
         <button onclick={check} disabled={!url.trim() || busy}>Check link</button>
+        <button onclick={openFile} title="A recording on this PC, e.g. from OBS">Open video file…</button>
       </div>
+      <div class="row small">
+        <button class="link" onclick={() => (showBulk = !showBulk)}>{showBulk ? 'Hide' : 'Add several links at once'}</button>
+      </div>
+      {#if showBulk}
+        <textarea rows="4" bind:value={bulk} placeholder="One link per line. They're processed one after another (fine to leave running overnight)."></textarea>
+        <div class="row"><button disabled={!bulk.trim()} onclick={() => { enqueue(bulk.split('\n')); bulk = ''; showBulk = false; }}>Add to queue</button></div>
+      {/if}
       <Busy p={probeProgress} />
       {#if info}
         <div class="row info">
@@ -241,8 +313,43 @@
           <span class="grow"></span>
           <button class="primary" onclick={start} disabled={busy}>Find clips</button>
         </div>
-        <Busy p={jobProgress} />
       {/if}
+    </section>
+
+    {#if queue.length}
+      <section class="panel col" style="max-width:860px">
+        <div class="row">
+          <h2 class="grow" style="margin:0">Queue</h2>
+          <span class="small muted">Clips: {count} · language: {language}</span>
+          <button onclick={() => (queue = queue.filter((q) => q.status === 'waiting' || q.status === 'running'))}>Clear finished</button>
+        </div>
+        {#each queue as q, i}
+          <div class="row small">
+            <span class="tag">{q.status}</span>
+            <span class="grow ellipsis" title={q.src}>{q.src}</span>
+            {#if q.status === 'done' && q.id}<button class="link" onclick={() => (view = { name: 'job', id: q.id! })}>Open</button>{/if}
+            {#if q.status === 'failed'}<span class="muted ellipsis" title={q.error}>{q.error}</span>
+              <button class="link" onclick={() => { q.status = 'waiting'; runQueue(); }}>Retry</button>{/if}
+            {#if q.status === 'waiting'}<button class="link" onclick={() => queue.splice(i, 1)}>Remove</button>{/if}
+          </div>
+          {#if q.status === 'running'}<Busy p={jobProgress} />{/if}
+        {/each}
+        <span class="small muted">You can open a job from the list below while it's still processing, to see rough picks early.</span>
+      </section>
+    {/if}
+
+    <section class="panel col" style="max-width:860px">
+      <h2 style="margin:0">Watched channels</h2>
+      <span class="small muted">While Clipper is open it checks these every 30 minutes and clips new videos automatically.</span>
+      {#each settings?.watch ?? [] as w}
+        <div class="row small"><span class="grow ellipsis">{w.url}</span><button class="link" onclick={() => removeWatch(w.url)}>Stop watching</button></div>
+      {/each}
+      <div class="row">
+        <input class="grow" placeholder="Channel link, e.g. youtube.com/@name/streams or twitch.tv/name/videos" bind:value={watchUrl} />
+        <button disabled={!watchUrl.trim() || !!watchProgress} onclick={addWatch}>Watch</button>
+        {#if settings?.watch?.length}<button onclick={checkWatched}>Check now</button>{/if}
+      </div>
+      <Busy p={watchProgress} />
     </section>
 
     <section class="col" style="max-width:860px; margin-top:20px">
@@ -278,4 +385,6 @@
   main { padding: 18px; display: flex; flex-direction: column; gap: 14px; }
   .info img { width: 160px; border-radius: 6px; }
   .jobrow { display: flex; gap: 10px; align-items: center; text-align: left; padding: 10px 12px; }
+  .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 480px; }
+  textarea { width: 100%; box-sizing: border-box; }
 </style>

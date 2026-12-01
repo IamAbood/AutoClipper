@@ -15,7 +15,8 @@ const USAGE: &str = "usage:
   clipper transcribe <job> [--model M] [--lang auto|en|ar]
   clipper analyze <job> [--count N]               score moments -> candidates.json
   clipper render <job> <clip> [--aspect 9:16|16:9] [--quality proxy|full]
-  clipper export <job> <clip> <folder> [--formats mp4,srt,clipproj,fcpxml,capcut]
+  clipper export <job> <clip> <folder> [--formats mp4,srt,clipproj,fcpxml,capcut,thumbnail]
+  clipper compile <job> <clip,clip,...> <out.mp4>
   clipper caption-test <out.png>                  render an Arabic+Latin caption sample
 
 Data folder: %CLIPPER_HOME% if set, else %APPDATA%\\Clipper";
@@ -167,10 +168,19 @@ async fn run(cancel: &Cancel) -> Result<()> {
             let edit = render::ClipEdit::load_or_create(&j, clip.parse()?, &s)?;
             let all = a.flag("formats").unwrap_or("mp4,srt,clipproj,fcpxml,capcut");
             let has = |f: &str| all.split(',').any(|x| x.trim() == f);
-            let f = export::Formats { mp4: has("mp4"), srt: has("srt"), clipproj: has("clipproj"), fcpxml: has("fcpxml"), capcut: has("capcut") };
+            let f = export::Formats { mp4: has("mp4"), srt: has("srt"), clipproj: has("clipproj"), fcpxml: has("fcpxml"), capcut: has("capcut"), thumbnail: has("thumbnail") };
             for p in export::export_clip(&j, &edit, &s, std::path::Path::new(out_dir), f, cancel, &progress).await? {
                 println!("\n-> {}", p.display());
             }
+        }
+        ["compile", id, clips, out] => {
+            let j = Job::load(id)?;
+            let s = Settings::load();
+            tools::ensure_tools(cancel, &progress).await?;
+            let edits = clips.split(',').map(|c| render::ClipEdit::load_or_create(&j, c.trim().parse()?, &s)).collect::<Result<Vec<_>>>()?;
+            export::compilation(&j, &edits, &s, std::path::Path::new(out), cancel, &progress).await?;
+            println!("
+-> {out}");
         }
         ["caption-test", out] => {
             tools::ensure_tools(cancel, &progress).await?;

@@ -6,6 +6,7 @@ pub mod avatar;
 pub mod captions;
 pub mod export;
 pub mod fetch;
+pub mod follow;
 pub mod job;
 pub mod models;
 pub mod paths;

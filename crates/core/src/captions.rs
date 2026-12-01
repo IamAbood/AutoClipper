@@ -12,6 +12,24 @@ use std::path::PathBuf;
 
 pub const LATIN_FONT: &str = "Noto Sans";
 pub const ARABIC_FONT: &str = "Noto Sans Arabic";
+pub const EMOJI_FONT: &str = "Noto Emoji";
+
+/// Emoji shown after a word when `CaptionStyle::emoji` is on. Matched on the normalized word;
+/// a trailing `*` matches any word starting with it.
+const EMOJI: &[(&str, &str)] = &[
+    ("haha*", "😂"), ("lol", "😂"), ("lmao*", "😂"), ("هههه*", "😂"), ("funny", "😂"),
+    ("insane", "🔥"), ("fire", "🔥"), ("clutch", "🔥"), ("crazy", "🤯"), ("wow", "😮"),
+    ("omg", "😱"), ("scary", "😱"), ("wtf", "😳"), ("dead", "💀"), ("money", "💰"),
+    ("win", "🏆"), ("won", "🏆"), ("gg", "🏆"), ("love", "💖"), ("مستحيل", "😱"), ("والله", "😳"),
+];
+
+pub fn emoji_for(word: &str) -> Option<&'static str> {
+    let w = crate::signals::normalize(word);
+    EMOJI.iter().find(|(k, _)| match k.strip_suffix('*') {
+        Some(p) => w.starts_with(p),
+        None => w == *k,
+    }).map(|e| e.1)
+}
 
 /// Bundled fonts, written to <data>\fonts on first use (libass reads them via `fontsdir`).
 pub fn ensure_fonts() -> Result<PathBuf> {
@@ -20,6 +38,7 @@ pub fn ensure_fonts() -> Result<PathBuf> {
     for (name, bytes) in [
         ("NotoSans-Bold.ttf", &include_bytes!("../../../assets/fonts/NotoSans-Bold.ttf")[..]),
         ("NotoSansArabic-Bold.ttf", &include_bytes!("../../../assets/fonts/NotoSansArabic-Bold.ttf")[..]),
+        ("NotoEmoji.ttf", &include_bytes!("../../../assets/fonts/NotoEmoji.ttf")[..]),
     ] {
         let p = dir.join(name);
         if std::fs::metadata(&p).map(|m| m.len()).ok() != Some(bytes.len() as u64) {
@@ -67,21 +86,39 @@ pub fn lines(words: &[Word], per_line: usize) -> Vec<&[Word]> {
 }
 
 /// Build the ASS document. `words` are clip-relative (0 = clip start). `w`×`h` is the output size.
-pub fn build_ass(words: &[Word], style: &CaptionStyle, w: u32, h: u32) -> String {
+/// `title` (may be empty) is shown in a box near the top for the whole clip.
+pub fn build_ass(words: &[Word], style: &CaptionStyle, w: u32, h: u32, title: &str) -> String {
     let k = w.min(h) as f64 / 1080.0;
     let size = (style.size as f64 * k).round();
     let outline = (5.0 * k).round().max(1.0);
     let (color, hi, line_c) = (ass_color(&style.color), ass_color(&style.highlight), ass_color(&style.outline));
+    // "box": opaque box behind the line (BorderStyle 3 uses the outline colour as the box).
+    let (border, pad) = if style.animation == "box" { (3, (14.0 * k).round()) } else { (1, outline) };
     let mut s = String::new();
     let _ = write!(
         s,
         "[Script Info]\nScriptType: v4.00+\nPlayResX: {w}\nPlayResY: {h}\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n\
          [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
-         Style: Default,{LATIN_FONT},{size},{color},{hi},{line_c},&H80000000,-1,0,0,0,100,100,0,0,1,{outline},0,5,{m},{m},0,1\n\n\
+         Style: Default,{LATIN_FONT},{size},{color},{hi},{line_c},{line_c},-1,0,0,0,100,100,0,0,{border},{pad},0,5,{m},{m},0,1\n\
+         Style: Title,{LATIN_FONT},{tsize},&H00FFFFFF,&H00FFFFFF,&H20000000,&H20000000,-1,0,0,0,100,100,0,0,3,{tpad},0,5,{m},{m},0,1\n\n\
          [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
-        m = (60.0 * k).round()
+        m = (60.0 * k).round(),
+        tsize = (size * 0.85).round(),
+        tpad = (16.0 * k).round(),
     );
+    let font_for = |t: &str| if is_arabic(t) { ARABIC_FONT } else { LATIN_FONT };
+    if !title.trim().is_empty() {
+        let t = clean(title.trim());
+        let _ = writeln!(s, "Dialogue: 1,{},9:59:59.00,Title,,0,0,0,,{{\\pos({},{})\\fn{}}}{t}", ass_time(0.0), w / 2, (0.12 * h as f64).round(), font_for(&t));
+    }
     let (px, py) = ((w as f64 / 2.0).round(), (style.position * h as f64).round());
+    // Tags for the word being spoken; plain words get the line's resting state.
+    let on = match style.animation.as_str() {
+        "pop" => format!("{{\\c{hi}\\fscx100\\fscy100\\t(0,90,\\fscx118\\fscy118)}}"),
+        "bounce" => format!("{{\\c{hi}\\fscx135\\fscy135\\t(0,150,\\fscx100\\fscy100)}}"),
+        _ => format!("{{\\c{hi}}}"),
+    };
+    let off = format!("{{\\c{color}\\fscx100\\fscy100}}");
     let all = lines(words, style.words_per_line);
     for (li, line) in all.iter().enumerate() {
         // Keep the line up through short gaps, until the next line starts (max +0.5 s).
@@ -104,12 +141,15 @@ pub fn build_ass(words: &[Word], style: &CaptionStyle, w: u32, h: u32) -> String
                 }
                 let t = clean(&word.text);
                 if j == i {
-                    let _ = write!(text, "{{\\c{hi}}}{t}{{\\c{color}}}");
+                    let _ = write!(text, "{on}{t}{off}");
                 } else {
                     text.push_str(&t);
                 }
                 if ar {
                     let _ = write!(text, "{{\\fn{LATIN_FONT}}}");
+                }
+                if let Some(e) = style.emoji.then(|| emoji_for(&word.text)).flatten() {
+                    let _ = write!(text, " {{\\fn{EMOJI_FONT}}}{e}{{\\fn{LATIN_FONT}}}");
                 }
             }
             let _ = writeln!(s, "Dialogue: 0,{},{},Default,,0,0,0,,{text}", ass_time(start), ass_time(end));
@@ -144,12 +184,16 @@ mod tests {
     #[test]
     fn ass_highlights_each_word_and_marks_arabic() {
         let words = [w(0.0, 0.4, "Hello"), w(0.4, 0.9, "والله"), w(0.9, 1.3, "wow.")];
-        let ass = build_ass(&words, &CaptionStyle::default(), 1080, 1920);
+        let style = CaptionStyle { animation: "none".into(), ..CaptionStyle::default() };
+        let ass = build_ass(&words, &style, 1080, 1920, "");
         let ev: Vec<&str> = ass.lines().filter(|l| l.starts_with("Dialogue")).collect();
         assert_eq!(ev.len(), 3);
         assert!(ev[0].contains("0:00:00.00,0:00:00.40"));
         assert!(ev[1].contains(&format!("{{\\fn{ARABIC_FONT}}}{{\\c&H0000D4FF}}والله")));
         assert!(ass.contains("PlayResY: 1920"));
+        let fancy = CaptionStyle { emoji: true, ..CaptionStyle::default() };
+        let ass = build_ass(&[w(0.0, 0.5, "hahaha")], &fancy, 1080, 1920, "Big moment");
+        assert!(ass.contains("\\t(0,90,") && ass.contains("😂") && ass.contains("Title,,0,0,0,,{\\pos(540,230)"), "{ass}");
         assert_eq!(ass_color("#FFD400"), "&H0000D4FF");
     }
 

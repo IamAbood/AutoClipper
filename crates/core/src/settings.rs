@@ -32,6 +32,16 @@ pub struct Settings {
 
     pub caption: CaptionStyle,
     pub avatar: AvatarSettings,
+    /// Channels checked for new videos while the app is open.
+    pub watch: Vec<Watch>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct Watch {
+    pub url: String,
+    /// Video ids already seen (only newer uploads get queued).
+    pub seen: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -42,6 +52,7 @@ pub struct Weights {
     pub keywords: f64,
     pub heatmap: f64,
     pub speech_rate: f64,
+    pub reactions: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -64,6 +75,10 @@ pub struct CaptionStyle {
     /// Vertical position of the caption centre, 0 = top, 1 = bottom.
     pub position: f64,
     pub words_per_line: usize,
+    /// "none", "pop", "bounce" or "box".
+    pub animation: String,
+    /// Add an emoji after words like "haha" or "insane".
+    pub emoji: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -134,13 +149,14 @@ impl Default for Settings {
             language: "auto".into(),
             caption: CaptionStyle::default(),
             avatar: AvatarSettings::default(),
+            watch: Vec::new(),
         }
     }
 }
 
 impl Default for Weights {
     fn default() -> Self {
-        Weights { loudness: 1.0, chat: 1.5, keywords: 1.0, heatmap: 1.0, speech_rate: 0.7 }
+        Weights { loudness: 1.0, chat: 1.5, keywords: 1.0, heatmap: 1.0, speech_rate: 0.7, reactions: 0.8 }
     }
 }
 
@@ -154,6 +170,8 @@ impl Default for CaptionStyle {
             outline: "#000000".into(),
             position: 0.72,
             words_per_line: 4,
+            animation: "pop".into(),
+            emoji: false,
         }
     }
 }

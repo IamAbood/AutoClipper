@@ -124,7 +124,8 @@
       <label>Transcript keywords <input type="number" min="0" step="0.1" bind:value={s.weights.keywords} /></label>
       <label>Most-replayed graph <input type="number" min="0" step="0.1" bind:value={s.weights.heatmap} /></label>
       <label>Fast / loud speech <input type="number" min="0" step="0.1" bind:value={s.weights.speech_rate} /></label>
-      <p class="small muted">0 turns a signal off. Each signal is normalized, so weights compare directly.</p>
+      <label>Reactions (laughs, screams, sudden noise) <input type="number" min="0" step="0.1" bind:value={s.weights.reactions} /></label>
+      <p class="small muted">0 turns a signal off. Each signal is normalized, so weights compare directly. 👍 / 👎 on clips nudge these automatically.</p>
     </section>
 
     <section class="panel col">
@@ -151,6 +152,12 @@
       <h3>Captions</h3>
       <label>Font size (px at 1080p) <input type="number" min="20" max="200" bind:value={s.caption.size} /></label>
       <label>Words per line <input type="number" min="1" max="12" bind:value={s.caption.words_per_line} /></label>
+      <label>Style
+        <select bind:value={s.caption.animation}>
+          <option value="none">Classic</option><option value="pop">Pop</option><option value="bounce">Bounce</option><option value="box">Boxed</option>
+        </select>
+      </label>
+      <label><input type="checkbox" bind:checked={s.caption.emoji} /> Emoji on keywords (haha 😂, insane 🔥…)</label>
       <label>Vertical position (0 top – 1 bottom) <input type="number" min="0.05" max="0.95" step="0.01" bind:value={s.caption.position} /></label>
       <label>Text <input type="color" bind:value={s.caption.color} /></label>
       <label>Highlight <input type="color" bind:value={s.caption.highlight} /></label>
