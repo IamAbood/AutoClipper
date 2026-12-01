@@ -1,0 +1,61 @@
+:root {
+  --bg: #15161c;
+  --panel: #1e2029;
+  --panel2: #272a36;
+  --line: #343848;
+  --text: #e8e9ef;
+  --muted: #9a9db0;
+  --accent: #ffd400;
+  --accent-text: #1a1a1a;
+  --bad: #ff6b6b;
+  --good: #5ad19a;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.45 "Segoe UI", "Noto Sans", "Noto Sans Arabic", Tahoma, sans-serif;
+}
+h1, h2, h3 { margin: 0 0 8px; font-weight: 600; }
+h1 { font-size: 22px; }
+h2 { font-size: 17px; }
+h3 { font-size: 14px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+button {
+  background: var(--panel2);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 12px;
+  font: inherit;
+  cursor: pointer;
+}
+button:hover:not(:disabled) { border-color: var(--muted); }
+button:disabled { opacity: .45; cursor: default; }
+button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); font-weight: 600; }
+button.link { background: none; border: none; color: var(--accent); padding: 0; }
+input, select, textarea {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 8px;
+  font: inherit;
+}
+input[type=checkbox] { width: auto; }
+input:focus, select:focus, textarea:focus { outline: 1px solid var(--accent); }
+label { display: flex; gap: 6px; align-items: center; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
+.row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.col { display: flex; flex-direction: column; gap: 10px; }
+.muted { color: var(--muted); }
+.small { font-size: 12px; }
+.grow { flex: 1; }
+.bar { height: 8px; background: var(--panel2); border-radius: 4px; overflow: hidden; }
+.bar > div { height: 100%; background: var(--accent); transition: width .2s; }
+.bar.indeterminate > div { width: 30% !important; animation: slide 1.2s infinite ease-in-out; }
+@keyframes slide { 0% { margin-left: -30%; } 100% { margin-left: 100%; } }
+.err { border: 1px solid var(--bad); background: #2a1719; border-radius: 8px; padding: 10px 12px; }
+.err pre { white-space: pre-wrap; max-height: 260px; overflow: auto; font-size: 12px; background: #0d0d10; padding: 8px; border-radius: 6px; }
+.tag { font-size: 11px; padding: 1px 6px; border-radius: 10px; background: var(--panel2); color: var(--muted); }

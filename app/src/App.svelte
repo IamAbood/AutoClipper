@@ -1,0 +1,187 @@
+<script lang="ts">
+  import { open } from '@tauri-apps/plugin-dialog';
+  import { call, task, toError, fmtTime, type ApiError, type Progress } from './lib/api';
+  import Busy from './lib/Busy.svelte';
+  import ErrorBox from './lib/ErrorBox.svelte';
+  import JobView from './Job.svelte';
+  import Editor from './Editor.svelte';
+  import SettingsView from './Settings.svelte';
+
+  type View = { name: 'home' } | { name: 'job'; id: string } | { name: 'editor'; id: string; clip: number } | { name: 'settings' };
+  let view = $state<View>({ name: 'home' });
+  let status = $state<any>(null);
+  let settings = $state<any>(null);
+  let error = $state<ApiError | null>(null);
+
+  // Setup
+  let setupProgress = $state<Progress | null>(null);
+
+  // Home
+  let url = $state('');
+  let info = $state<any>(null);
+  let probeProgress = $state<Progress | null>(null);
+  let jobProgress = $state<Progress | null>(null);
+  let count = $state(5);
+  let language = $state('auto');
+  let jobs = $state<any[]>([]);
+
+  async function refresh() {
+    status = await call('setup_status');
+    settings = await call('get_settings');
+    count = settings.clip_count;
+    language = settings.language;
+    jobs = await call('list_jobs');
+  }
+  refresh();
+
+  async function runSetup() {
+    error = null;
+    try {
+      await task('run_setup', {}, (p) => (setupProgress = p));
+    } catch (e) {
+      error = toError(e);
+    }
+    setupProgress = null;
+    await refresh();
+  }
+
+  async function check() {
+    error = null;
+    info = null;
+    try {
+      info = await task('probe_url', { url: url.trim() }, (p) => (probeProgress = p));
+    } catch (e) {
+      error = toError(e);
+    }
+    probeProgress = null;
+  }
+
+  async function start() {
+    error = null;
+    try {
+      const id = await task<string>('start_job', { url: url.trim(), count, language }, (p) => (jobProgress = p));
+      jobProgress = null;
+      url = '';
+      info = null;
+      await refresh();
+      view = { name: 'job', id };
+    } catch (e) {
+      error = toError(e);
+      jobProgress = null;
+      await refresh();
+    }
+  }
+
+  async function openProject() {
+    error = null;
+    const path = await open({ filters: [{ name: 'Clipper project', extensions: ['clipproj'] }] });
+    if (!path) return;
+    try {
+      const r = await call<any>('open_project', { path });
+      view = { name: 'editor', id: r.job_id, clip: r.clip_id };
+    } catch (e) {
+      error = toError(e);
+    }
+  }
+
+  const busy = $derived(!!(probeProgress || jobProgress));
+</script>
+
+<header class="row">
+  <button class="link brand" onclick={() => { view = { name: 'home' }; refresh(); }}>✂ Clipper</button>
+  <span class="grow"></span>
+  <button onclick={() => (view = { name: 'settings' })}>Settings</button>
+</header>
+
+<main>
+  <ErrorBox {error} onclose={() => (error = null)} />
+
+  {#if !status}
+    <p class="muted">Loading…</p>
+  {:else if view.name === 'settings'}
+    <SettingsView onclose={() => { view = { name: 'home' }; refresh(); }} />
+  {:else if !status.ready}
+    <section class="panel col" style="max-width:720px">
+      <h1>Welcome to Clipper</h1>
+      <p>
+        Before the first job, Clipper downloads its helper tools (yt-dlp, ffmpeg, deno, TwitchDownloader and
+        whisper.cpp{status.nvidia ? ' with NVIDIA GPU support' : ''}) and the speech model
+        <strong>{status.model_name}</strong>. Everything is checked against pinned SHA-256 hashes.
+      </p>
+      <p class="muted small">
+        Saved to: <code>{status.data_dir}</code><br />
+        To use another drive or a smaller speech model, open <button class="link" onclick={() => (view = { name: 'settings' })}>Settings</button>
+        first (a new data folder needs an app restart).
+      </p>
+      <div class="row">
+        <button class="primary" disabled={!!setupProgress} onclick={runSetup}>Download and set up</button>
+        <span class="small muted">tools {status.tools ? '✓' : '—'} · model {status.model ? '✓' : '—'}</span>
+      </div>
+      <Busy p={setupProgress} />
+    </section>
+  {:else if view.name === 'home'}
+    <section class="panel col" style="max-width:860px">
+      <h1>New clips</h1>
+      <p class="small muted">Only clip content you own or have permission to use.</p>
+      <div class="row">
+        <input class="grow" placeholder="Paste a YouTube, Twitch, Kick… link" bind:value={url}
+          onkeydown={(e) => e.key === 'Enter' && url.trim() && !busy && check()} disabled={busy} />
+        <button onclick={check} disabled={!url.trim() || busy}>Check link</button>
+      </div>
+      <Busy p={probeProgress} />
+      {#if info}
+        <div class="row info">
+          {#if info.thumbnail}<img src={info.thumbnail} alt="" />{/if}
+          <div class="col grow" style="gap:4px">
+            <strong>{info.title}</strong>
+            <span class="small muted">
+              {info.site} · {fmtTime(info.duration)}
+              · chat replay: {info.has_chat ? 'yes' : 'no'} · most-replayed graph: {info.has_heatmap ? 'yes' : 'no'}
+            </span>
+          </div>
+        </div>
+        <div class="row">
+          <label>Clips <input type="number" min="1" max="50" bind:value={count} style="width:70px" disabled={busy} /></label>
+          <label>Language
+            <select bind:value={language} disabled={busy}>
+              <option value="auto">Auto-detect</option>
+              <option value="en">English</option>
+              <option value="ar">Arabic</option>
+            </select>
+          </label>
+          <span class="grow"></span>
+          <button class="primary" onclick={start} disabled={busy}>Find clips</button>
+        </div>
+        <Busy p={jobProgress} />
+      {/if}
+    </section>
+
+    <section class="col" style="max-width:860px; margin-top:20px">
+      <div class="row">
+        <h2 class="grow" style="margin:0">Previous jobs</h2>
+        <button onclick={openProject}>Open project…</button>
+      </div>
+      {#each jobs as j (j.job.id)}
+        <button class="jobrow" onclick={() => (view = { name: 'job', id: j.job.id })}>
+          <span class="grow">{j.job.title}</span>
+          <span class="small muted">{j.job.extractor} · {fmtTime(j.job.duration)}</span>
+          {#if !j.analyzed}<span class="tag">unfinished</span>{/if}
+        </button>
+      {:else}
+        <p class="muted small">No jobs yet.</p>
+      {/each}
+    </section>
+  {:else if view.name === 'job'}
+    <JobView id={view.id} onedit={(clip) => (view = { name: 'editor', id: (view as any).id, clip })} />
+  {:else if view.name === 'editor'}
+    <Editor jobId={view.id} clipId={view.clip} onback={() => (view = { name: 'job', id: (view as any).id })} />
+  {/if}
+</main>
+
+<style>
+  header { padding: 10px 18px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  .brand { font-size: 17px; font-weight: 700; color: var(--text); }
+  main { padding: 18px; display: flex; flex-direction: column; gap: 14px; }
+  .info img { width: 160px; border-radius: 6px; }
+  .jobrow { display: flex; gap: 10px; align-items: center; text-align: left; width: 100%; padding: 10px 12px; }
+</style>
