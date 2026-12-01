@@ -4,7 +4,17 @@
   import Busy from './lib/Busy.svelte';
   import ErrorBox from './lib/ErrorBox.svelte';
 
-  let { id, onedit }: { id: string; onedit: (clip: number) => void } = $props();
+  let { id, onedit, ondeleted }: { id: string; onedit: (clip: number) => void; ondeleted: () => void } = $props();
+
+  async function deleteJob() {
+    if (!confirm(`Delete "${data.job.title}"?\n\nThis removes the downloaded video, transcript and clip edits. Files you already exported are kept.`)) return;
+    try {
+      await call('delete_job', { id });
+      ondeleted();
+    } catch (e) {
+      error = toError(e);
+    }
+  }
 
   let data = $state<any>(null);
   let error = $state<ApiError | null>(null);
@@ -78,7 +88,11 @@
 
 {#if data}
   <section class="panel col">
-    <h1>{data.job.title}</h1>
+    <div class="row">
+      <h1 class="grow" style="margin:0">{data.job.title}</h1>
+      <button onclick={() => call('reveal', { path: data.dir })}>Open folder</button>
+      <button onclick={deleteJob} disabled={!!progress}>Delete job</button>
+    </div>
     <div class="small muted">{data.job.extractor} · {fmtTime(data.job.duration)} · <a href={data.job.url} target="_blank">{data.job.url}</a></div>
     <div class="row">
       <label>Clips <input type="number" min="1" max="50" bind:value={count} style="width:70px" /></label>

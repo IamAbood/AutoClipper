@@ -1,6 +1,7 @@
 <script lang="ts">
   import { open } from '@tauri-apps/plugin-dialog';
-  import { call, toError, type ApiError } from './lib/api';
+  import { call, task, toError, type ApiError, type Progress } from './lib/api';
+  import Busy from './lib/Busy.svelte';
   import ErrorBox from './lib/ErrorBox.svelte';
 
   let { onclose }: { onclose: () => void } = $props();
@@ -41,9 +42,8 @@
     try {
       s.transcript_keywords = textToKw(transcriptKw);
       s.chat_keywords = textToKw(chatKw);
-      const dataChanged = JSON.parse(original).data_dir !== s.data_dir;
       take(await call('save_settings', { settings: s }));
-      note = dataChanged ? 'Saved. Restart Clipper to use the new data folder.' : 'Saved.';
+      note = 'Saved.';
     } catch (e) {
       error = toError(e);
     }
@@ -55,9 +55,28 @@
     note = 'Defaults restored.';
   }
 
-  async function pick(field: 'data_dir' | 'output_dir') {
+  async function pick(field: 'output_dir') {
     const d = await open({ directory: true, defaultPath: s[field] || undefined });
     if (d) s[field] = d;
+  }
+
+  let status = $state<any>(null);
+  let moving = $state<Progress | null>(null);
+  call('setup_status').then((v) => (status = v));
+
+  async function moveData() {
+    const d = await open({ directory: true, defaultPath: status.data_dir });
+    if (!d) return;
+    if (!confirm(`Move all Clipper data to\n${d}\n\nClipper restarts when it's done.`)) return;
+    error = null;
+    try {
+      await save();
+      await task('set_data_dir', { path: d, moveExisting: true }, (p) => (moving = p));
+      await call('restart_app');
+    } catch (e) {
+      error = toError(e);
+    }
+    moving = null;
   }
 
   async function importPack() {
@@ -159,10 +178,17 @@
       <label class="col" style="align-items:stretch">Default export folder
         <div class="row"><input class="grow" bind:value={s.output_dir} /><button onclick={() => pick('output_dir')}>Choose…</button></div>
       </label>
-      <label class="col" style="align-items:stretch">Data folder (tools, models, downloads)
-        <div class="row"><input class="grow" bind:value={s.data_dir} placeholder="Default: %APPDATA%\Clipper" /><button onclick={() => pick('data_dir')}>Choose…</button></div>
-      </label>
-      <p class="small muted">Downloads and models need several GB; pick a roomy drive. Changing it needs a restart; existing files are not moved.</p>
+      <div class="col" style="gap:6px">
+        <span>Data folder (tools, models, downloaded videos, log)</span>
+        <code class="small">{status?.data_dir}</code>
+        <div class="row">
+          <button onclick={() => call('reveal', { path: status.data_dir })}>Open</button>
+          <button onclick={moveData} disabled={!!moving}>Move to another folder…</button>
+          <button onclick={() => call('reveal', { path: status.log })}>View log</button>
+        </div>
+        <Busy p={moving} />
+      </div>
+      <p class="small muted">Moving copies everything to the new folder, removes it from the old one, and restarts Clipper.</p>
     </section>
   </div>
 {/if}

@@ -25,8 +25,47 @@
   let language = $state('auto');
   let jobs = $state<any[]>([]);
 
+  let dataDir = $state('');
+  let moveProgress = $state<Progress | null>(null);
+
+  async function moveLeftovers() {
+    error = null;
+    try {
+      await task('move_leftovers', {}, (p) => (moveProgress = p));
+    } catch (e) {
+      error = toError(e);
+    }
+    moveProgress = null;
+    await refresh();
+  }
+
+  async function chooseDataDir() {
+    error = null;
+    try {
+      await task('set_data_dir', { path: dataDir.trim(), moveExisting: true }, (p) => (setupProgress = p));
+      await call('restart_app');
+    } catch (e) {
+      error = toError(e);
+      setupProgress = null;
+    }
+  }
+
+  async function deleteJob(j: any) {
+    if (!confirm(`Delete "${j.job.title}"?\n\nThis removes the downloaded video, transcript and clip edits (${gb(j.bytes)}). Files you already exported are kept.`)) return;
+    error = null;
+    try {
+      await call('delete_job', { id: j.job.id });
+    } catch (e) {
+      error = toError(e);
+    }
+    jobs = await call('list_jobs');
+  }
+
+  const gb = (b: number) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(b / 1e6))} MB`);
+
   async function refresh() {
     status = await call('setup_status');
+    if (!dataDir) dataDir = status.suggested_dir;
     settings = await call('get_settings');
     count = settings.clip_count;
     language = settings.language;
@@ -96,13 +135,38 @@
 <main>
   <ErrorBox {error} onclose={() => (error = null)} />
 
+  {#if status?.data_dir_chosen && status.leftover_bytes > 0}
+    <div class="panel col" style="max-width:860px; border-color:var(--accent)">
+      <div class="row">
+        <span class="grow">Found {gb(status.leftover_bytes)} of Clipper files in AppData. Move them to <code>{status.data_dir}</code>? (No re-download needed.)</span>
+        <button class="primary" disabled={!!moveProgress} onclick={moveLeftovers}>Move them</button>
+      </div>
+      <Busy p={moveProgress} />
+    </div>
+  {/if}
+
   {#if !status}
     <p class="muted">Loading…</p>
   {:else if view.name === 'settings'}
     <SettingsView onclose={() => { view = { name: 'home' }; refresh(); }} />
-  {:else if !status.ready}
+  {:else if !status.data_dir_chosen}
     <section class="panel col" style="max-width:720px">
       <h1>Welcome to Clipper</h1>
+      <p>
+        First, choose where Clipper keeps its files: helper tools, the speech model and downloaded videos.
+        This needs several GB (long streams are 1–3 GB per hour), so pick a drive with plenty of space.
+      </p>
+      <div class="row">
+        <input class="grow" bind:value={dataDir} />
+        <button onclick={async () => { const d = await open({ directory: true, defaultPath: dataDir }); if (d) dataDir = d as string; }}>Choose…</button>
+        <button class="primary" disabled={!dataDir.trim() || !!setupProgress} onclick={chooseDataDir}>Use this folder</button>
+      </div>
+      <p class="small muted">You can move it later in Settings. Only a tiny settings file stays in AppData.</p>
+      <Busy p={setupProgress} />
+    </section>
+  {:else if !status.ready}
+    <section class="panel col" style="max-width:720px">
+      <h1>Download helper tools</h1>
       <p>
         Before the first job, Clipper downloads its helper tools (yt-dlp, ffmpeg, deno, TwitchDownloader and
         whisper.cpp{status.nvidia ? ' with NVIDIA GPU support' : ''}) and the speech model
@@ -110,8 +174,8 @@
       </p>
       <p class="muted small">
         Saved to: <code>{status.data_dir}</code><br />
-        To use another drive or a smaller speech model, open <button class="link" onclick={() => (view = { name: 'settings' })}>Settings</button>
-        first (a new data folder needs an app restart).
+        To use a smaller speech model (faster, less accurate) or move the data folder, open
+        <button class="link" onclick={() => (view = { name: 'settings' })}>Settings</button> first.
       </p>
       <div class="row">
         <button class="primary" disabled={!!setupProgress} onclick={runSetup}>Download and set up</button>
@@ -162,17 +226,22 @@
         <button onclick={openProject}>Open project…</button>
       </div>
       {#each jobs as j (j.job.id)}
-        <button class="jobrow" onclick={() => (view = { name: 'job', id: j.job.id })}>
-          <span class="grow">{j.job.title}</span>
-          <span class="small muted">{j.job.extractor} · {fmtTime(j.job.duration)}</span>
-          {#if !j.analyzed}<span class="tag">unfinished</span>{/if}
-        </button>
+        <div class="row">
+          <button class="jobrow grow" onclick={() => (view = { name: 'job', id: j.job.id })}>
+            <span class="grow">{j.job.title}</span>
+            <span class="small muted">{j.job.extractor} · {fmtTime(j.job.duration)} · {gb(j.bytes)}</span>
+            {#if !j.analyzed}<span class="tag">unfinished</span>{/if}
+          </button>
+          <button title="Open folder" onclick={() => call('reveal', { path: j.dir })}>Folder</button>
+          <button title="Delete job" onclick={() => deleteJob(j)}>Delete</button>
+        </div>
       {:else}
         <p class="muted small">No jobs yet.</p>
       {/each}
     </section>
   {:else if view.name === 'job'}
-    <JobView id={view.id} onedit={(clip) => (view = { name: 'editor', id: (view as any).id, clip })} />
+    <JobView id={view.id} onedit={(clip) => (view = { name: 'editor', id: (view as any).id, clip })}
+      ondeleted={() => { view = { name: 'home' }; refresh(); }} />
   {:else if view.name === 'editor'}
     <Editor jobId={view.id} clipId={view.clip} onback={() => (view = { name: 'job', id: (view as any).id })} />
   {/if}
@@ -183,5 +252,5 @@
   .brand { font-size: 17px; font-weight: 700; color: var(--text); }
   main { padding: 18px; display: flex; flex-direction: column; gap: 14px; }
   .info img { width: 160px; border-radius: 6px; }
-  .jobrow { display: flex; gap: 10px; align-items: center; text-align: left; width: 100%; padding: 10px 12px; }
+  .jobrow { display: flex; gap: 10px; align-items: center; text-align: left; padding: 10px 12px; }
 </style>

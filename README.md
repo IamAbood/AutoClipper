@@ -14,21 +14,18 @@ machine-learning part is Whisper, which turns speech into text on your own PC.
 ## For friends: install and use
 
 ### 1. Install
-1. Get `Clipper_0.1.0_x64-setup.exe` from whoever sent you this.
+1. Get `Clipper_0.2.0_x64-setup.exe` from whoever sent you this.
 2. Double-click it. Windows SmartScreen may say *"Windows protected your PC"* because the app
    isn't code-signed → click **More info → Run anyway**.
-3. It installs just for you (no admin needed) and adds a **Clipper** shortcut.
+3. The installer asks **who to install for** ("Anyone" installs into Program Files and needs admin;
+   "Only for me" needs no admin) and **where** — you can pick any folder, e.g. `D:\Programs\Clipper`.
 
 ### 2. First run (one time, ~10 minutes)
-Clipper downloads its helper tools and the speech model — about **2.5 GB** with an NVIDIA GPU,
-about **1.8 GB** without.
-
-- **Low on space on C:?** Before clicking *Download*, open **Settings → Folders → Data folder**,
-  pick a folder on another drive, **Save**, then close and reopen Clipper.
-- **Slow PC / no NVIDIA GPU?** In **Settings → Speech recognition**, pick a smaller model
-  (`small` or `base`) before downloading. Smaller = faster but less accurate.
-
-Then click **Download and set up** and wait for it to finish.
+1. **Choose a data folder.** Clipper suggests one on a non-system drive. Tools, the speech model
+   and downloaded videos all go there. Only a tiny `settings.toml` stays in AppData.
+2. Optional: in **Settings → Speech recognition**, pick a smaller model (`small` or `base`) if your
+   PC is slow or has no NVIDIA GPU. Smaller = faster but less accurate.
+3. Click **Download and set up**: about **2.5 GB** with an NVIDIA GPU, **1.8 GB** without.
 
 ### 3. Make clips
 1. Paste a link (YouTube, Twitch VOD or clip, Kick, or most video sites) and click **Check link**.
@@ -75,9 +72,14 @@ Missing optional images fall back to the closest one. Import it in **Settings �
 The mouth opens when the audio gets louder than the "open" threshold, blinks happen every 2–6 s,
 and it bounces on sudden loud sounds — all adjustable in Settings.
 
+### Managing space
+- Each job keeps the full downloaded video (long streams: 1–3 GB per hour). The home screen shows
+  each job's size; **Delete** removes it (exports you made are kept). **Folder** opens it.
+- **Settings → Folders → Move to another folder…** moves all Clipper data to another drive and restarts.
+
 ### When something goes wrong
 - Errors show a one-line message; click **Show tool output** for the details.
-- A log is written to `%APPDATA%\Clipper\clipper.log` — send it along when asking for help.
+- **Settings → Folders → View log** opens `clipper.log` — send it along when asking for help.
 - Missing chat or "most replayed" data is normal; Clipper just uses the other signals.
 
 ---

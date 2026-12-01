@@ -108,7 +108,9 @@ fn get_settings() -> Settings {
 }
 
 #[tauri::command]
-fn save_settings(settings: Settings) -> R<Settings> {
+fn save_settings(mut settings: Settings) -> R<Settings> {
+    // The data folder only changes through set_data_dir (which moves files); never from the form.
+    settings.data_dir = Settings::load().data_dir;
     settings.save()?;
     Ok(settings)
 }
@@ -129,7 +131,11 @@ fn setup_status() -> Value {
         .is_some_and(|m| std::fs::metadata(models::model_path(m.0)).is_ok_and(|f| f.len() == m.1));
     let vad_ok = paths::models_dir().join(models::VAD_FILE).is_file();
     json!({
-        "ready": tools::all_installed() && model_ok && vad_ok,
+        "data_dir_chosen": paths::data_dir_chosen(),
+        "leftover_bytes": paths::leftover_bytes(),
+        "suggested_dir": paths::suggest_data_dir(),
+        "log": paths::log_path(),
+        "ready": paths::data_dir_chosen() && tools::all_installed() && model_ok && vad_ok,
         "tools": tools::all_installed(),
         "model": model_ok,
         "model_name": s.whisper_model,
@@ -147,6 +153,42 @@ fn run_setup(app: AppHandle, state: State<AppState>) -> u64 {
         models::ensure_vad(&cancel, on).await?;
         Ok(Value::Null)
     })
+}
+
+/// Choose (or change) the data folder, moving existing files there. The app restarts afterwards.
+#[tauri::command]
+fn set_data_dir(app: AppHandle, state: State<AppState>, path: String, move_existing: bool) -> u64 {
+    spawn_task(&app, &state, move |cancel, emit| async move {
+        let to = PathBuf::from(path.trim());
+        if !to.is_absolute() {
+            anyhow::bail!("please choose a full folder path, like D:\\Clipper");
+        }
+        let from = paths::app_dir();
+        if move_existing {
+            let (f, t) = (from.clone(), to.clone());
+            tokio::task::spawn_blocking(move || paths::move_data(&f, &t, &cancel, &*emit)).await??;
+        } else {
+            std::fs::create_dir_all(&to)?;
+        }
+        let mut s = Settings::load();
+        s.data_dir = to.to_string_lossy().into_owned();
+        s.save()?;
+        Ok(json!(to))
+    })
+}
+
+/// Move Clipper files left in AppData into the chosen data folder (no re-download needed).
+#[tauri::command]
+fn move_leftovers(app: AppHandle, state: State<AppState>) -> u64 {
+    spawn_task(&app, &state, move |cancel, emit| async move {
+        tokio::task::spawn_blocking(move || paths::move_data(&paths::config_dir(), &paths::app_dir(), &cancel, &*emit)).await??;
+        Ok(Value::Null)
+    })
+}
+
+#[tauri::command]
+fn restart_app(app: AppHandle) {
+    app.restart();
 }
 
 #[tauri::command]
@@ -219,15 +261,40 @@ fn reprocess_job(app: AppHandle, state: State<AppState>, id: String, count: usiz
     })
 }
 
+fn dir_size(p: &Path) -> u64 {
+    std::fs::read_dir(p)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => dir_size(&e.path()),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
 #[tauri::command]
 fn list_jobs() -> Vec<Value> {
     Job::list()
         .into_iter()
         .map(|j| {
             let analyzed = j.dir().join("candidates.json").is_file();
-            json!({ "job": j, "analyzed": analyzed })
+            json!({ "job": j, "analyzed": analyzed, "bytes": dir_size(&j.dir()), "dir": j.dir() })
         })
         .collect()
+}
+
+/// Delete a job folder (downloaded video, transcript, edits). Exports elsewhere are untouched.
+#[tauri::command]
+fn delete_job(id: String) -> R<()> {
+    let ok_id = !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    let dir = paths::jobs_dir().join(&id);
+    if !ok_id || !dir.join("job.json").is_file() {
+        return Err(anyhow::anyhow!("no such job: {id}").into());
+    }
+    std::fs::remove_dir_all(&dir).map_err(|e| anyhow::anyhow!("couldn't delete {} ({e}). Close any program using its files and try again.", dir.display()))?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -243,7 +310,7 @@ fn get_job(id: String) -> R<Value> {
         .filter_map(|k| ClipEdit::load_or_create(&j, k.id, &s).ok())
         .map(|e| json!({ "clip_id": e.clip_id, "start": e.start, "end": e.end, "aspect": e.aspect }))
         .collect();
-    Ok(json!({ "job": j, "candidates": c, "options": options, "edits": edits, "has_transcript": j.dir().join("transcript.json").is_file() }))
+    Ok(json!({ "job": j, "dir": j.dir(), "candidates": c, "options": options, "edits": edits, "has_transcript": j.dir().join("transcript.json").is_file() }))
 }
 
 // ---------- editor ----------
@@ -377,15 +444,35 @@ fn reveal(path: String) {
 }
 
 fn main() {
-    // Log to <config>\clipper.log so friends can send it when something breaks.
-    let _ = std::fs::create_dir_all(paths::config_dir());
-    match std::fs::File::create(paths::config_dir().join("clipper.log")) {
+    let data = paths::app_dir();
+    let _ = std::fs::create_dir_all(&data);
+    // Once a data folder is chosen, leave only settings.toml in AppData: clear what an earlier run left there.
+    if data != paths::config_dir() {
+        let _ = std::fs::remove_dir_all(paths::config_dir().join("webview"));
+        let _ = std::fs::remove_file(paths::config_dir().join("clipper.log"));
+        // WebView2's default cache from versions before the cache moved to the data folder.
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let _ = std::fs::remove_dir_all(PathBuf::from(local).join("com.clipper.desktop"));
+        }
+    }
+    // Log to <data>\clipper.log so friends can send it when something breaks.
+    match std::fs::File::create(paths::log_path()) {
         Ok(f) => tracing_subscriber::fmt().with_ansi(false).with_writer(Mutex::new(f)).init(),
         Err(_) => tracing_subscriber::fmt().init(),
     }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
+        .setup(move |app| {
+            // Created here (not in tauri.conf.json) so WebView2's cache lives in the data folder, not AppData.
+            tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::default())
+                .title("Clipper")
+                .inner_size(1320.0, 880.0)
+                .min_inner_size(960.0, 640.0)
+                .data_directory(data.join("webview"))
+                .build()?;
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             cancel_task,
             get_settings,
@@ -398,6 +485,10 @@ fn main() {
             start_job,
             reprocess_job,
             list_jobs,
+            delete_job,
+            set_data_dir,
+            move_leftovers,
+            restart_app,
             get_job,
             get_clip,
             save_edit,
