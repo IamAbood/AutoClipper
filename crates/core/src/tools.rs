@@ -1,0 +1,272 @@
+//! The single gateway for external tools: pinned versions, installation, and invocation.
+
+use crate::{check_cancel, fetch, paths, Cancel, Cancelled, Progress};
+use anyhow::{Context, Result};
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    YtDlp,
+    Ffmpeg,
+    Ffprobe,
+    TwitchDownloader,
+}
+
+impl Tool {
+    pub fn exe_name(self) -> &'static str {
+        match self {
+            Tool::YtDlp => "yt-dlp.exe",
+            Tool::Ffmpeg => "ffmpeg.exe",
+            Tool::Ffprobe => "ffprobe.exe",
+            Tool::TwitchDownloader => "TwitchDownloaderCLI.exe",
+        }
+    }
+
+    pub fn path(self) -> PathBuf {
+        paths::bin_dir().join(self.exe_name())
+    }
+}
+
+/// One pinned download. `files` maps a path inside the zip (or "" for a bare exe) to the exe name in bin\.
+struct Pin {
+    name: &'static str,
+    url: &'static str,
+    sha256: &'static str,
+    files: &'static [(&'static str, &'static str)],
+}
+
+const PINS: &[Pin] = &[
+    Pin {
+        name: "yt-dlp 2026.11.23",
+        url: "https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp.exe",
+        sha256: "622ed48023cac1daa52a3bf3a6ac38f03514de214b5f0fa069389fd0f6d17e5c",
+        files: &[("", "yt-dlp.exe")],
+    },
+    Pin {
+        name: "ffmpeg 9.1",
+        url: "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip",
+        sha256: "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd",
+        files: &[
+            ("ffmpeg-9.1-essentials_build/bin/ffmpeg.exe", "ffmpeg.exe"),
+            ("ffmpeg-9.1-essentials_build/bin/ffprobe.exe", "ffprobe.exe"),
+        ],
+    },
+    Pin {
+        name: "TwitchDownloaderCLI 1.56.5",
+        url: "https://github.com/lay295/TwitchDownloader/releases/download/1.56.5/TwitchDownloaderCLI-1.56.5-Windows-x64.zip",
+        sha256: "8b1b0695f2b1b6bf0d2535fab4b84032951cded8cf4078dfdf4d58e391c813a0",
+        files: &[("TwitchDownloaderCLI.exe", "TwitchDownloaderCLI.exe")],
+    },
+];
+
+/// A stamp file per pin records which archive hash is installed, so a changed pin re-downloads.
+fn stamp_path(pin: &Pin) -> PathBuf {
+    paths::bin_dir().join(format!("{}.sha256", pin.files[0].1))
+}
+
+fn is_installed(pin: &Pin) -> bool {
+    let bin = paths::bin_dir();
+    std::fs::read_to_string(stamp_path(pin)).is_ok_and(|s| s.trim() == pin.sha256)
+        && pin.files.iter().all(|(_, exe)| bin.join(exe).is_file())
+}
+
+pub fn all_installed() -> bool {
+    PINS.iter().all(is_installed)
+}
+
+/// Download, verify and install any missing/outdated tools into %APPDATA%\Clipper\bin.
+pub async fn ensure_tools(cancel: &Cancel, on: Progress<'_>) -> Result<()> {
+    let bin = paths::bin_dir();
+    tokio::fs::create_dir_all(&bin).await?;
+    for pin in PINS.iter().filter(|p| !is_installed(p)) {
+        let label = format!("Downloading {}", pin.name);
+        let is_zip = pin.url.ends_with(".zip");
+        let dl = bin.join(if is_zip { "_download.zip" } else { pin.files[0].1 });
+        fetch::download_verified(pin.url, &dl, pin.sha256, &label, cancel, on).await?;
+        if is_zip {
+            on(&format!("Extracting {}", pin.name), f64::NAN);
+            let tmp = bin.join("_extract");
+            let _ = tokio::fs::remove_dir_all(&tmp).await;
+            tokio::fs::create_dir_all(&tmp).await?;
+            extract_zip(&dl, &tmp).await?;
+            for (inner, exe) in pin.files {
+                tokio::fs::rename(tmp.join(inner), bin.join(exe))
+                    .await
+                    .with_context(|| format!("installing {exe} from {}", pin.name))?;
+            }
+            let _ = tokio::fs::remove_dir_all(&tmp).await;
+            let _ = tokio::fs::remove_file(&dl).await;
+        }
+        tokio::fs::write(stamp_path(pin), pin.sha256).await?;
+    }
+    Ok(())
+}
+
+/// Windows 10 1803+ ships bsdtar as tar.exe, which reads zip files.
+async fn extract_zip(zip: &Path, into: &Path) -> Result<()> {
+    let tar = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into()))
+        .join("System32")
+        .join("tar.exe");
+    let out = no_window(tokio::process::Command::new(&tar))
+        .arg("-xf")
+        .arg(zip)
+        .arg("-C")
+        .arg(into)
+        .output()
+        .await
+        .with_context(|| format!("running {}", tar.display()))?;
+    if !out.status.success() {
+        return Err(ToolError {
+            tool: "tar.exe".into(),
+            status: out.status.to_string(),
+            stderr: String::from_utf8_lossy(&out.stderr).into(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// A tool exited with a failure. `stderr` holds the (tail of the) tool's stderr for the error view.
+#[derive(Debug, thiserror::Error)]
+#[error("{tool} failed ({status}): {}", last_line(.stderr))]
+pub struct ToolError {
+    pub tool: String,
+    pub status: String,
+    pub stderr: String,
+}
+
+fn last_line(s: &str) -> &str {
+    s.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no error output")
+}
+
+fn no_window(mut cmd: tokio::process::Command) -> tokio::process::Command {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+/// Which stream a line came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stream {
+    Stdout,
+    Stderr,
+}
+
+const STDERR_KEEP: usize = 64 * 1024;
+
+/// Run a tool to completion. Every output line is passed to `on_line`; stdout is returned.
+/// Killed promptly when `cancel` is set.
+pub async fn run<I, S>(
+    tool: Tool,
+    args: I,
+    cwd: Option<&Path>,
+    cancel: &Cancel,
+    mut on_line: impl FnMut(Stream, &str),
+) -> Result<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    check_cancel(cancel)?;
+    let exe = tool.path();
+    let mut cmd = no_window(tokio::process::Command::new(&exe));
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .kill_on_drop(true);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    tracing::debug!(?cmd, "running tool");
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("starting {} (is it installed? run setup)", exe.display()))?;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    spawn_reader(child.stdout.take().unwrap(), Stream::Stdout, tx.clone());
+    spawn_reader(child.stderr.take().unwrap(), Stream::Stderr, tx);
+
+    let (mut stdout, mut stderr) = (String::new(), String::new());
+    loop {
+        tokio::select! {
+            msg = rx.recv() => match msg {
+                Some((stream, line)) => {
+                    on_line(stream, &line);
+                    let buf = if stream == Stream::Stdout { &mut stdout } else { &mut stderr };
+                    buf.push_str(&line);
+                    buf.push('\n');
+                    if stderr.len() > STDERR_KEEP * 2 {
+                        keep_tail(&mut stderr, STDERR_KEEP);
+                    }
+                }
+                None => break,
+            },
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                if check_cancel(cancel).is_err() {
+                    let _ = child.kill().await;
+                    return Err(Cancelled.into());
+                }
+            }
+        }
+    }
+    let status = child.wait().await?;
+    if !status.success() {
+        keep_tail(&mut stderr, STDERR_KEEP);
+        return Err(ToolError { tool: tool.exe_name().into(), status: status.to_string(), stderr }.into());
+    }
+    Ok(stdout)
+}
+
+fn keep_tail(s: &mut String, keep: usize) {
+    if s.len() > keep {
+        let cut = (s.len() - keep..s.len()).find(|&i| s.is_char_boundary(i)).unwrap_or(s.len());
+        s.drain(..cut);
+    }
+}
+
+#[test]
+fn keep_tail_respects_char_boundaries() {
+    let mut s = "والله".repeat(10);
+    keep_tail(&mut s, 7);
+    assert!(s.len() <= 7 && "والله".repeat(10).ends_with(&s));
+}
+
+fn spawn_reader(
+    r: impl AsyncRead + Unpin + Send + 'static,
+    stream: Stream,
+    tx: tokio::sync::mpsc::UnboundedSender<(Stream, String)>,
+) {
+    tokio::spawn(async move {
+        let mut r = BufReader::new(r);
+        let mut line = Vec::new();
+        // Split on \n and \r so carriage-return progress bars arrive as separate lines.
+        loop {
+            let chunk = match r.fill_buf().await {
+                Ok(c) if !c.is_empty() => c,
+                _ => break,
+            };
+            let len = chunk.len();
+            for &b in chunk {
+                if b == b'\n' || b == b'\r' {
+                    if !line.is_empty() {
+                        let _ = tx.send((stream, String::from_utf8_lossy(&line).into_owned()));
+                        line.clear();
+                    }
+                } else {
+                    line.push(b);
+                }
+            }
+            r.consume(len);
+        }
+        if !line.is_empty() {
+            let _ = tx.send((stream, String::from_utf8_lossy(&line).into_owned()));
+        }
+    });
+}
