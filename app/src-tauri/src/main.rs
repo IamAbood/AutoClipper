@@ -191,6 +191,40 @@ fn restart_app(app: AppHandle) {
     app.restart();
 }
 
+/// Newer version on GitHub Releases, if any. Offline or no release yet → null.
+#[tauri::command]
+async fn check_update(app: AppHandle) -> Option<Value> {
+    use tauri_plugin_updater::UpdaterExt;
+    match app.updater().ok()?.check().await {
+        Ok(u) => u.map(|u| json!({ "version": u.version, "current": u.current_version, "notes": u.body })),
+        Err(e) => {
+            tracing::warn!("update check failed: {e}");
+            None
+        }
+    }
+}
+
+/// Download, verify (signature) and install the update, then restart.
+#[tauri::command]
+fn install_update(app: AppHandle, state: State<AppState>) -> u64 {
+    let handle = app.clone();
+    spawn_task(&app, &state, move |_cancel, emit| async move {
+        use tauri_plugin_updater::UpdaterExt;
+        let update = handle.updater()?.check().await?.ok_or_else(|| anyhow::anyhow!("No update available"))?;
+        let mut got = 0usize;
+        update
+            .download_and_install(
+                |n, total| {
+                    got += n;
+                    emit("Downloading update", total.map_or(f64::NAN, |t| got as f64 / t as f64));
+                },
+                || {},
+            )
+            .await?;
+        handle.restart();
+    })
+}
+
 #[tauri::command]
 fn model_list() -> Vec<Value> {
     models::MODELS.iter().map(|m| json!({ "name": m.0, "mb": m.1 / 1_000_000 })).collect()
@@ -462,6 +496,7 @@ fn main() {
     }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState::default())
         .setup(move |app| {
             // Created here (not in tauri.conf.json) so WebView2's cache lives in the data folder, not AppData.
@@ -489,6 +524,8 @@ fn main() {
             set_data_dir,
             move_leftovers,
             restart_app,
+            check_update,
+            install_update,
             get_job,
             get_clip,
             save_edit,

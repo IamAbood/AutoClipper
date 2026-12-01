@@ -106,6 +106,13 @@ npx tauri build                         # -> target\release\bundle\nsis\Clipper_
 ```
 Set `CLIPPER_HOME=D:\SomeFolder` to keep settings and data out of `%APPDATA%` while developing.
 
+### Releasing (auto-update)
+On GitHub: **Releases → Draft a new release**, create a tag like `v0.3.0`, and click **Publish**.
+The `Release` workflow builds the installer with the tag's version, signs it, and attaches it with
+`latest.json` to that release. Installed apps check on start and show **Update and restart**.
+It needs the repo secret `TAURI_SIGNING_PRIVATE_KEY` (the minisign key whose public half is in
+`tauri.conf.json`). Losing that key means existing installs can no longer verify updates.
+
 ### CLI
 ```
 clipper setup [--model NAME]

@@ -73,6 +73,19 @@
   }
   refresh();
 
+  let update = $state<any>(null);
+  let updateProgress = $state<Progress | null>(null);
+  call<any>('check_update').then((u) => (update = u));
+  async function installUpdate() {
+    error = null;
+    try {
+      await task('install_update', {}, (p) => (updateProgress = p));
+    } catch (e) {
+      error = toError(e);
+      updateProgress = null;
+    }
+  }
+
   async function runSetup() {
     error = null;
     try {
@@ -134,6 +147,18 @@
 
 <main>
   <ErrorBox {error} onclose={() => (error = null)} />
+
+  {#if update}
+    <div class="panel col" style="max-width:860px; border-color:var(--accent)">
+      <div class="row">
+        <span class="grow">Clipper {update.version} is available (you have {update.current}).</span>
+        <button class="primary" disabled={!!updateProgress} onclick={installUpdate}>Update and restart</button>
+        <button disabled={!!updateProgress} onclick={() => (update = null)}>Later</button>
+      </div>
+      {#if update.notes}<p class="small muted" style="white-space:pre-line; margin:0">{update.notes}</p>{/if}
+      <Busy p={updateProgress} />
+    </div>
+  {/if}
 
   {#if status?.data_dir_chosen && status.leftover_bytes > 0}
     <div class="panel col" style="max-width:860px; border-color:var(--accent)">
