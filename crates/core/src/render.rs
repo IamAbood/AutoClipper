@@ -62,6 +62,24 @@ pub struct ClipEdit {
     pub music: String,
     #[serde(default = "music_volume")]
     pub music_volume: f64,
+    /// Split layout: share of the frame used by the top person (0.2–0.8).
+    #[serde(default = "split_top")]
+    pub split_top: f64,
+    /// Split layout: who's on screen from each mark on (sorted by time; none = both throughout).
+    #[serde(default)]
+    pub shots: Vec<Shot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Shot {
+    /// Source time (s) this view starts.
+    pub t: f64,
+    /// "both", "top" or "bottom".
+    pub view: String,
+}
+
+fn split_top() -> f64 {
+    SPLIT_TOP
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -86,7 +104,7 @@ fn music_volume() -> f64 {
     0.25
 }
 
-/// Share of the 9:16 frame used by the facecam in split layout.
+/// Default share of the 9:16 frame used by the facecam in split layout.
 pub const SPLIT_TOP: f64 = 0.4;
 
 impl ClipEdit {
@@ -121,6 +139,8 @@ impl ClipEdit {
             zoom_punch: false,
             music: String::new(),
             music_volume: music_volume(),
+            split_top: SPLIT_TOP,
+            shots: Vec::new(),
         })
     }
 
@@ -227,6 +247,32 @@ pub fn geometry(src: (u32, u32), aspect: &str, crop_x: f64, q: Quality) -> (u32,
 /// ffmpeg expression for the crop's x offset in px (`t` = seconds from clip start):
 /// a constant, or a piecewise-linear path when auto-follow is on.
 fn crop_x_expr(edit: &ClipEdit, span: f64) -> String {
+    format!("'{}'", crop_x_raw(edit, span))
+}
+
+/// When each view is on screen, as an ffmpeg expression over clip time; None when no shots
+/// are marked (split shows both people throughout).
+fn shot_expr(edit: &ClipEdit, view: &str) -> Option<String> {
+    if edit.shots.is_empty() {
+        return None;
+    }
+    let mut s = edit.shots.clone();
+    s.sort_by(|a, b| a.t.total_cmp(&b.t));
+    let terms: Vec<String> = s
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| k.view == view)
+        .map(|(i, k)| {
+            let a = (k.t - edit.start).max(0.0);
+            let b = s.get(i + 1).map_or(1e6, |n| n.t - edit.start);
+            format!("gte(t,{a:.3})*lt(t,{b:.3})")
+        })
+        .collect();
+    Some(if terms.is_empty() { "0".into() } else { terms.join("+") })
+}
+
+/// [`crop_x_expr`] without the filtergraph quotes.
+fn crop_x_raw(edit: &ClipEdit, span: f64) -> String {
     if edit.follow.len() < 2 {
         return format!("{}", (span * edit.crop_x.clamp(0.0, 1.0)).round());
     }
@@ -240,7 +286,7 @@ fn crop_x_expr(edit: &ClipEdit, span: f64) -> String {
     }
     let (tn, xn) = k[k.len() - 1];
     e += &format!("+gte(t,{tn:.3})*{xn:.4}");
-    format!("'{span:.0}*({e})'")
+    format!("{span:.0}*({e})")
 }
 
 /// Output size + video filter chain (crop/scale, split layout, auto-follow) for an edit.
@@ -249,7 +295,7 @@ pub fn frame_filter(src: (u32, u32), edit: &ClipEdit, q: Quality) -> (u32, u32, 
     let half = if q == Quality::Proxy { 0.5 } else { 1.0 };
     if edit.is_split() {
         let (ow, oh) = (even(1080.0 * half), even(1920.0 * half));
-        let top = even(oh as f64 * SPLIT_TOP);
+        let top = even(oh as f64 * edit.split_top.clamp(0.2, 0.8));
         let bot = oh - top;
         let cw = even((edit.cam.w * sw).clamp(16.0, sw));
         let ch = even((cw as f64 * top as f64 / ow as f64).min(sh));
@@ -258,11 +304,27 @@ pub fn frame_filter(src: (u32, u32), edit: &ClipEdit, q: Quality) -> (u32, u32, 
         let r = ow as f64 / bot as f64;
         let (gw, gh) = if sw / sh > r { (even(sh * r), sh as u32) } else { (sw as u32, even(sw / r)) };
         let gy = ((sh - gh as f64) / 2.0).round();
-        let gx = crop_x_expr(edit, sw - gw as f64);
+        let gx = crop_x_raw(edit, sw - gw as f64);
+        let both = format!("split[cam][game];[cam]crop={cw}:{ch}:{cx}:{cy},scale={ow}:{top}[top];[game]crop={gw}:{gh}:'{gx}':{gy},scale={ow}:{bot}[bot];[top][bot]vstack");
+        let (Some(only_top), Some(only_bot)) = (shot_expr(edit, "top"), shot_expr(edit, "bottom")) else {
+            return (ow, oh, both);
+        };
+        // Full screen for one person at the same zoom as their panel, 9:16, centred on it.
+        let fh = (cw as f64 * oh as f64 / ow as f64).min(sh);
+        let fw = even(fh * ow as f64 / oh as f64);
+        let fh = even(fh);
+        let fx = (cx + cw as f64 / 2.0 - fw as f64 / 2.0).clamp(0.0, sw - fw as f64).round();
+        let fy = (cy + ch as f64 / 2.0 - fh as f64 / 2.0).clamp(0.0, (sh - fh as f64).max(0.0)).round();
+        let bw = even(gh as f64 * ow as f64 / oh as f64).min(gw);
+        let bx = format!("min(max(({gx})+{},0),{})", (gw - bw) / 2, sw as u32 - bw);
         return (
             ow,
             oh,
-            format!("split[cam][game];[cam]crop={cw}:{ch}:{cx}:{cy},scale={ow}:{top}[top];[game]crop={gw}:{gh}:{gx}:{gy},scale={ow}:{bot}[bot];[top][bot]vstack"),
+            format!(
+                "split=3[s1][s2][s3];[s1]{both}[both];[s2]crop={fw}:{fh}:{fx}:{fy},scale={ow}:{oh}[fa];\
+                 [s3]crop={bw}:{gh}:'{bx}':{gy},scale={ow}:{oh}[fb];\
+                 [both][fa]overlay=0:0:enable='{only_top}'[o1];[o1][fb]overlay=0:0:enable='{only_bot}'"
+            ),
         );
     }
     let (ow, oh, plain) = geometry(src, &edit.aspect, edit.crop_x, q);
@@ -557,6 +619,8 @@ mod tests {
             zoom_punch: false,
             music: String::new(),
             music_volume: 0.25,
+            split_top: SPLIT_TOP,
+            shots: Vec::new(),
         };
         e.text_overrides.insert("10200".into(), "the".into());
         e.text_overrides.insert("10600".into(), "".into());
@@ -569,6 +633,14 @@ mod tests {
         let (w, h, f) = frame_filter((1920, 1080), &e, Quality::Full);
         assert_eq!((w, h), (1080, 1920));
         assert!(f.contains("scale=1080:768[top]") && f.contains("scale=1080:1152[bot]") && f.ends_with("vstack"), "{f}");
+
+        // Manual shots: person A alone from 12 s, both again from 15 s.
+        e.split_top = 0.5;
+        e.shots = vec![Shot { t: 15.0, view: "both".into() }, Shot { t: 12.0, view: "top".into() }];
+        let (_, _, f) = frame_filter((1920, 1080), &e, Quality::Full);
+        assert!(f.starts_with("split=3[s1][s2][s3];[s1]split[cam][game]") && f.contains("scale=1080:960[top]"), "{f}");
+        assert!(f.contains("[both][fa]overlay=0:0:enable='gte(t,2.000)*lt(t,5.000)'[o1]") && f.ends_with("enable='0'"), "{f}");
+        e.shots.clear();
 
         // Auto-follow: crop moves between keys.
         e.layout = single();

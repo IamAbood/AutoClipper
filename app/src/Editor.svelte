@@ -27,7 +27,18 @@
   let vh = $state(9);
   let imgRatio = $state(1);
 
-  const SPLIT_TOP = 0.4;
+  const splitTop = () => clamp(edit?.split_top ?? 0.4, 0.2, 0.8);
+  const VIEWS: Record<string, string> = { both: 'Both', top: 'Top person only', bottom: 'Bottom person only' };
+  /** Who's on screen at source time s (split layout): the last mark at or before s. */
+  function viewAt(s: number): string {
+    let v = 'both';
+    for (const k of [...(edit?.shots ?? [])].sort((a: any, b: any) => a.t - b.t)) if (k.t <= s + 1e-6) v = k.view;
+    return v;
+  }
+  function markShot(view: string) {
+    const at = Math.round(t * 100) / 100;
+    edit.shots = [...edit.shots.filter((k: any) => Math.abs(k.t - at) > 0.05), { t: at, view }].sort((a: any, b: any) => a.t - b.t);
+  }
   // Safe areas: where each app's buttons/labels cover the video (fractions of the frame).
   const PLATFORMS: Record<string, { name: string; max: number; cap: number; top: number; bottom: number; right: number }> = {
     tiktok: { name: 'TikTok', max: 600, cap: 0.62, top: 0.1, bottom: 0.22, right: 0.14 },
@@ -153,14 +164,26 @@
   function drawSplit() {
     if (!video || !video.videoWidth) return;
     const sw = video.videoWidth, sh = video.videoHeight;
-    const top = Math.round(frameH * SPLIT_TOP), bot = frameH - top;
+    const top = Math.round(frameH * splitTop()), bot = frameH - top;
     const cam = camRect(sw, sh, top, frameW);
     const c = cv?.getContext('2d');
     if (c) {
-      c.drawImage(video, cam.x, cam.y, cam.w, cam.h, 0, 0, frameW, top);
       const r = frameW / bot;
       const [gw, gh] = sw / sh > r ? [sh * r, sh] : [sw, sw / r];
-      c.drawImage(video, (sw - gw) * cropAt(video.currentTime), (sh - gh) / 2, gw, gh, 0, top, frameW, bot);
+      const gx = (sw - gw) * cropAt(video.currentTime);
+      const view = viewAt(video.currentTime);
+      if (view === 'top') {
+        // Same zoom as the top panel, full 9:16 frame, centred on the box (mirrors the renderer).
+        const fh = Math.min((cam.w * frameH) / frameW, sh), fw = (fh * frameW) / frameH;
+        const fx = clamp(cam.x + cam.w / 2 - fw / 2, 0, sw - fw), fy = clamp(cam.y + cam.h / 2 - fh / 2, 0, Math.max(sh - fh, 0));
+        c.drawImage(video, fx, fy, fw, fh, 0, 0, frameW, frameH);
+      } else if (view === 'bottom') {
+        const bw = Math.min((gh * frameW) / frameH, gw);
+        c.drawImage(video, clamp(gx + (gw - bw) / 2, 0, sw - bw), (sh - gh) / 2, bw, gh, 0, 0, frameW, frameH);
+      } else {
+        c.drawImage(video, cam.x, cam.y, cam.w, cam.h, 0, 0, frameW, top);
+        c.drawImage(video, gx, (sh - gh) / 2, gw, gh, 0, top, frameW, bot);
+      }
     }
     const k = camCv?.getContext('2d');
     if (k && camCv) {
@@ -184,7 +207,7 @@
     if (!video?.videoWidth) return;
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
     const s = CAM_W / video.videoWidth;
-    const top = Math.round(frameH * SPLIT_TOP);
+    const top = Math.round(frameH * splitTop());
     const cam = camRect(video.videoWidth, video.videoHeight, top, frameW);
     const px = (e.clientX - r.left) / s, py = (e.clientY - r.top) / s;
     const onHandle = Math.abs(px - (cam.x + cam.w)) < 14 / s && Math.abs(py - (cam.y + cam.h)) < 14 / s;
@@ -411,6 +434,7 @@
         <div class="sel" style="left:{pct(edit.start)}%;width:{pct(edit.end) - pct(edit.start)}%"></div>
         <div role="presentation" class="h" style="left:{pct(edit.start)}%" onpointerdown={(e) => dragHandle(e, 'start')}></div>
         <div role="presentation" class="h" style="left:{pct(edit.end)}%" onpointerdown={(e) => dragHandle(e, 'end')}></div>
+        {#if split}{#each edit.shots as k}<div class="shot" style="left:{pct(k.t)}%" title={VIEWS[k.view]}></div>{/each}{/if}
         <div class="ph" style="left:{pct(t)}%"></div>
       </div>
       <div class="row small muted"><span>{fmtTime(win.a)}</span><span class="grow"></span><span>{fmtTime(win.b)}</span></div>
@@ -427,12 +451,32 @@
         <h3>Format</h3>
         <div class="row">
           <label><input type="radio" checked={edit.layout !== 'split' && edit.aspect === '9:16'} onchange={() => { setLayout('single'); edit.aspect = '9:16'; }} /> 9:16 vertical</label>
-          <label><input type="radio" checked={split} onchange={() => setLayout('split')} /> 9:16 split (facecam + game)</label>
+          <label><input type="radio" checked={split} onchange={() => setLayout('split')} /> 9:16 split (two people, or facecam + game)</label>
           <label><input type="radio" checked={edit.layout !== 'split' && edit.aspect === '16:9'} onchange={() => { setLayout('single'); edit.aspect = '16:9'; }} /> 16:9 original</label>
         </div>
         {#if split}
-          <span class="small muted">Drag the yellow box onto the facecam; drag its corner to resize. It fills the top {SPLIT_TOP * 100}% of the clip.</span>
+          <span class="small muted">Drag the yellow box onto the top person (or facecam); drag its corner to resize. Drag the main picture sideways for the bottom person.</span>
+          <label class="row">Top part size <input type="range" min="0.2" max="0.8" step="0.05" bind:value={edit.split_top} />
+            <span class="small">{Math.round(splitTop() * 100)}% / {Math.round((1 - splitTop()) * 100)}%</span>
+            <button class="link small" onclick={() => (edit.split_top = 0.5)}>50/50</button></label>
           <canvas bind:this={camCv} class="campick" width={CAM_W} height={Math.round((CAM_W * vh) / vw)} onpointerdown={camDrag}></canvas>
+          <div class="col shots">
+            <span class="small"><strong>Who's on screen</strong> — move the playhead, then pick what shows from there on:</span>
+            <div class="row">
+              {#each Object.entries(VIEWS) as [v, label]}
+                <button class:primary={viewAt(t) === v} onclick={() => markShot(v)}>{label}</button>
+              {/each}
+            </div>
+            {#each edit.shots as k, i}
+              <div class="row small">
+                <button class="link" onclick={() => seek(k.t)}>{fmtTime(k.t)}</button>
+                <span class="grow">→ {VIEWS[k.view]}</span>
+                <button class="link" onclick={() => edit.shots.splice(i, 1)}>Remove</button>
+              </div>
+            {:else}
+              <span class="small muted">No marks: both people are shown the whole clip.</span>
+            {/each}
+          </div>
         {/if}
         {#if portrait}
           <div class="row">
@@ -543,6 +587,8 @@
   .timeline { position: relative; height: 36px; background: var(--panel2); border-radius: 6px; cursor: pointer; }
   .timeline .sel { position: absolute; top: 0; bottom: 0; background: rgba(255,212,0,.25); border: 1px solid var(--accent); }
   .timeline .h { position: absolute; top: -4px; bottom: -4px; width: 12px; margin-left: -6px; background: var(--accent); border-radius: 4px; cursor: ew-resize; }
+  .timeline .shot { position: absolute; top: 0; bottom: 0; width: 3px; margin-left: -1px; background: #6aa7ff; pointer-events: none; }
+  .shots { border-top: 1px solid var(--line); padding-top: 6px; gap: 6px; }
   .timeline .ph { position: absolute; top: 0; bottom: 0; width: 2px; background: #fff; pointer-events: none; }
   .side { min-width: 360px; }
   .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 180px; }

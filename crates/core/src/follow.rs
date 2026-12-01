@@ -2,7 +2,7 @@
 //! turn it into a smooth crop path.
 
 use crate::job::Job;
-use crate::render::{self, ClipEdit, SPLIT_TOP};
+use crate::render::{self, ClipEdit};
 use crate::signals::smooth;
 use crate::{tools, Cancel, Progress};
 use anyhow::{Context, Result};
@@ -52,7 +52,7 @@ pub fn path_from_centers(centers: &[f64], start: f64, window: f64) -> Vec<[f64; 
 pub async fn follow_path(job: &Job, edit: &ClipEdit, cancel: &Cancel, on: Progress<'_>) -> Result<Vec<[f64; 2]>> {
     let video = job.video_path()?;
     let (sw, sh) = render::probe_size(&video, cancel).await?;
-    let panel = if edit.is_split() { 1080.0 / (1920.0 * (1.0 - SPLIT_TOP)) } else { 9.0 / 16.0 };
+    let panel = if edit.is_split() { 1080.0 / (1920.0 * (1.0 - edit.split_top.clamp(0.2, 0.8))) } else { 9.0 / 16.0 };
     let window = (sh as f64 * panel / sw as f64).min(1.0);
     if window >= 0.99 {
         return Ok(Vec::new()); // nothing to follow: the crop is the full width

@@ -52,7 +52,10 @@ Click **Edit**:
   You can extend past the auto-picked range.
 - **9:16 vertical**: drag the picture sideways to choose what's in frame, or **Auto-follow action**
   to let the crop follow the movement.
-- **9:16 split**: facecam on top, gameplay below. Drag the yellow box onto the facecam.
+- **9:16 split**: two people (podcasts) or facecam + gameplay. Drag the yellow box onto the top
+  person, drag the picture for the bottom one, and set the size with **Top part size** (50/50 for
+  podcasts). Under **Who's on screen**, move the playhead and pick *Both*, *Top person only* or
+  *Bottom person only*: the clip cuts to that view from there on. Marks show in blue on the timeline.
 - **Platform** (TikTok / Shorts / Reels) trims to the length limit and shows in red where the app's
   buttons will cover the video.
 - **Hook text** at the top, **Zoom on loud hits**, caption styles (Classic / Pop / Bounce / Boxed),
