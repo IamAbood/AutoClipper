@@ -1,10 +1,17 @@
 //! Clipper pipeline library. No UI code lives here.
 
+pub mod analyze;
 pub mod audio;
+pub mod avatar;
+pub mod captions;
 pub mod fetch;
 pub mod job;
 pub mod models;
 pub mod paths;
+pub mod render;
+pub mod score;
+pub mod settings;
+pub mod signals;
 pub mod tools;
 pub mod transcribe;
 

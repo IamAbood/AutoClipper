@@ -226,6 +226,23 @@ pub async fn run<I, S>(
     args: I,
     cwd: Option<&Path>,
     cancel: &Cancel,
+    on_line: impl FnMut(Stream, &str),
+) -> Result<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    run_with_stdin(tool, args, cwd, None, cancel, on_line).await
+}
+
+/// Like [`run`], but byte buffers received on `stdin` are written to the tool's stdin
+/// (closed when the sender side is dropped). Used to pipe rendered frames into ffmpeg.
+pub async fn run_with_stdin<I, S>(
+    tool: Tool,
+    args: I,
+    cwd: Option<&Path>,
+    stdin: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
+    cancel: &Cancel,
     mut on_line: impl FnMut(Stream, &str),
 ) -> Result<String>
 where
@@ -236,7 +253,7 @@ where
     let exe = tool.path();
     let mut cmd = no_window(tokio::process::Command::new(&exe));
     cmd.args(args)
-        .stdin(Stdio::null())
+        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("PYTHONUTF8", "1")
@@ -250,6 +267,17 @@ where
         .spawn()
         .with_context(|| format!("starting {} (is it installed? run setup)", exe.display()))?;
 
+    if let (Some(mut frames), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            while let Some(buf) = frames.recv().await {
+                if pipe.write_all(&buf).await.is_err() {
+                    break;
+                }
+            }
+            let _ = pipe.shutdown().await;
+        });
+    }
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     spawn_reader(child.stdout.take().unwrap(), Stream::Stdout, tx.clone());
     spawn_reader(child.stderr.take().unwrap(), Stream::Stderr, tx);
@@ -291,10 +319,27 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    ffmpeg_in(args, None, None, duration, label, cancel, on).await
+}
+
+/// [`ffmpeg`] with a working directory and optional stdin feed.
+pub async fn ffmpeg_in<I, S>(
+    args: I,
+    cwd: Option<&Path>,
+    stdin: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
+    duration: f64,
+    label: &str,
+    cancel: &Cancel,
+    on: Progress<'_>,
+) -> Result<()>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     let mut all: Vec<std::ffi::OsString> =
         ["-hide_banner", "-nostats", "-loglevel", "error", "-progress", "pipe:1", "-y"].map(Into::into).into();
     all.extend(args.into_iter().map(|a| a.as_ref().to_owned()));
-    run(Tool::Ffmpeg, all, None, cancel, |stream, line| {
+    run_with_stdin(Tool::Ffmpeg, all, cwd, stdin, cancel, |stream, line| {
         if stream == Stream::Stdout {
             if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.parse::<f64>().ok()) {
                 let frac = if duration > 0.0 { (us / 1e6 / duration).clamp(0.0, 1.0) } else { f64::NAN };

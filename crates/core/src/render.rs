@@ -1,0 +1,386 @@
+//! Per-clip edit state and ffmpeg rendering: cut, crop, avatar overlay, burned captions.
+
+use crate::analyze::Candidates;
+use crate::job::Job;
+use crate::settings::{CaptionStyle, Settings};
+use crate::tools::{self, Tool};
+use crate::transcribe::{Transcript, Word};
+use crate::{audio, avatar, captions, Cancel, Progress};
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub const FPS: f64 = 30.0;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AvatarPlacement {
+    pub enabled: bool,
+    pub pack: String,
+    /// Centre of the character as fractions of the output frame.
+    pub x: f64,
+    pub y: f64,
+    /// Character height as a fraction of the output frame height.
+    pub scale: f64,
+}
+
+/// Everything the editor can change about one clip. Saved as clips\<id>\edit.json
+/// and exported as the .clipproj project file.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ClipEdit {
+    pub job_id: String,
+    pub clip_id: usize,
+    /// Seconds in the source video. Manual edits may go anywhere in the source.
+    pub start: f64,
+    pub end: f64,
+    /// "16:9" (source framing) or "9:16" (crop).
+    pub aspect: String,
+    /// Horizontal position of the 9:16 crop window: 0 = left edge, 0.5 = centre, 1 = right edge.
+    pub crop_x: f64,
+    pub captions: bool,
+    /// Edited caption words, keyed by the word's source start time in ms. "" deletes the word.
+    pub text_overrides: BTreeMap<String, String>,
+    pub caption: CaptionStyle,
+    pub avatar: AvatarPlacement,
+}
+
+impl ClipEdit {
+    pub fn dir(job: &Job, clip_id: usize) -> PathBuf {
+        job.dir().join("clips").join(clip_id.to_string())
+    }
+
+    pub fn from_candidate(job: &Job, clip_id: usize, s: &Settings) -> Result<ClipEdit> {
+        let c = Candidates::load(job).context("run analyze first")?;
+        let cand = c.candidates.iter().find(|c| c.id == clip_id).with_context(|| format!("no clip #{clip_id}"))?;
+        Ok(ClipEdit {
+            job_id: job.id.clone(),
+            clip_id,
+            start: cand.clip.start,
+            end: cand.clip.end,
+            aspect: s.aspect.clone(),
+            crop_x: 0.5,
+            captions: true,
+            text_overrides: BTreeMap::new(),
+            caption: s.caption.clone(),
+            avatar: AvatarPlacement {
+                enabled: s.avatar.enabled,
+                pack: s.avatar.pack.clone(),
+                x: s.avatar.x,
+                y: s.avatar.y,
+                scale: s.avatar.scale,
+            },
+        })
+    }
+
+    /// Saved edit if present, else a fresh one from the candidate.
+    pub fn load_or_create(job: &Job, clip_id: usize, s: &Settings) -> Result<ClipEdit> {
+        match std::fs::read(Self::dir(job, clip_id).join("edit.json")) {
+            Ok(b) => Ok(serde_json::from_slice(&b)?),
+            Err(_) => Self::from_candidate(job, clip_id, s),
+        }
+    }
+
+    pub fn save(&self, job: &Job) -> Result<()> {
+        let dir = Self::dir(job, self.clip_id);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("edit.json"), serde_json::to_string_pretty(self)?)?;
+        Ok(())
+    }
+
+    /// Caption words inside the clip with overrides applied, times relative to the clip start.
+    pub fn words(&self, t: Option<&Transcript>) -> Vec<Word> {
+        let Some(t) = t else { return Vec::new() };
+        t.words()
+            .filter(|w| w.end > self.start && w.start < self.end)
+            .filter_map(|w| {
+                let text = self.text_overrides.get(&word_key(w)).cloned().unwrap_or_else(|| w.text.clone());
+                let text = text.trim().to_string();
+                (!text.is_empty()).then(|| Word {
+                    start: (w.start - self.start).max(0.0),
+                    end: (w.end.min(self.end) - self.start).max(0.0),
+                    text,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Override key for a transcript word.
+pub fn word_key(w: &Word) -> String {
+    ((w.start * 1000.0).round() as u64).to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Quality {
+    /// Half resolution, fastest encoder settings — for the editor preview.
+    Proxy,
+    Full,
+}
+
+/// Source video size.
+pub async fn probe_size(video: &Path, cancel: &Cancel) -> Result<(u32, u32)> {
+    let out = tools::run(
+        Tool::Ffprobe,
+        ["-v".as_ref(), "error".as_ref(), "-select_streams".as_ref(), "v:0".as_ref(), "-show_entries".as_ref(),
+         "stream=width,height".as_ref(), "-of".as_ref(), "csv=p=0:s=x".as_ref(), video.as_os_str()],
+        None,
+        cancel,
+        |_, _| {},
+    )
+    .await?;
+    let (w, h) = out.trim().split_once('x').context("ffprobe: no video size")?;
+    Ok((w.trim().parse()?, h.trim().parse()?))
+}
+
+fn even(x: f64) -> u32 {
+    ((x / 2.0).round() as u32 * 2).max(2)
+}
+
+/// Output size + crop filter for an aspect choice.
+pub fn geometry(src: (u32, u32), aspect: &str, crop_x: f64, q: Quality) -> (u32, u32, String) {
+    let (sw, sh) = (src.0 as f64, src.1 as f64);
+    let half = if q == Quality::Proxy { 0.5 } else { 1.0 };
+    if aspect == "9:16" {
+        let (ow, oh) = (even(1080.0 * half), even(1920.0 * half));
+        // Largest 9:16 window inside the source.
+        let (cw, ch) = if sw / sh > 9.0 / 16.0 { (even(sh * 9.0 / 16.0), sh as u32) } else { (sw as u32, even(sw * 16.0 / 9.0)) };
+        let x = ((sw - cw as f64) * crop_x.clamp(0.0, 1.0)).round();
+        let y = ((sh - ch as f64) / 2.0).round();
+        (ow, oh, format!("crop={cw}:{ch}:{x}:{y},scale={ow}:{oh}"))
+    } else {
+        let oh = even(1080.0 * half);
+        let ow = even(sw * oh as f64 / sh);
+        (ow, oh, format!("scale={ow}:{oh}"))
+    }
+}
+
+/// NVENC availability, probed once per process.
+pub async fn has_nvenc(cancel: &Cancel) -> bool {
+    static NVENC: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
+    *NVENC
+        .get_or_init(|| async {
+            let ok = tools::run(
+                Tool::Ffmpeg,
+                ["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=256x256:d=0.2", "-c:v", "h264_nvenc", "-f", "null", "-"],
+                None,
+                cancel,
+                |_, _| {},
+            )
+            .await
+            .is_ok();
+            tracing::info!("NVENC available: {ok}");
+            ok
+        })
+        .await
+}
+
+async fn video_codec_args(q: Quality, cancel: &Cancel) -> Vec<&'static str> {
+    let nv = has_nvenc(cancel).await;
+    let mut v = match (nv, q) {
+        (true, Quality::Full) => vec!["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "20", "-b:v", "0"],
+        (true, Quality::Proxy) => vec!["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "28", "-b:v", "0"],
+        (false, Quality::Full) => vec!["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"],
+        (false, Quality::Proxy) => vec!["-c:v", "libx264", "-preset", "ultrafast", "-crf", "28"],
+    };
+    v.extend(["-pix_fmt", "yuv420p"]);
+    v
+}
+
+/// Pipe of avatar frames for one clip: (canvas w, h, overlay x, y, frame receiver).
+struct AvatarFeed {
+    w: u32,
+    h: u32,
+    x: i64,
+    y: i64,
+    rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+}
+
+/// Start generating avatar overlay frames on a blocking thread.
+/// `full_frame`: paint onto a full output-size canvas (for the separate overlay video).
+fn avatar_feed(job: &Job, edit: &ClipEdit, s: &Settings, ow: u32, oh: u32, full_frame: bool) -> Result<AvatarFeed> {
+    let env = audio::ensure_envelope(job)?;
+    let pack = avatar::Pack::load(&edit.avatar.pack)?;
+    let k = oh.min(ow) as f64 / 1080.0;
+    let frames = pack.scaled((edit.avatar.scale * oh as f64).round().max(8.0) as u32);
+    let bounce = s.avatar.bounce * k;
+    let margin = bounce.ceil() as u32 + 2;
+    let (sw, sh) = (frames.iter().map(|f| f.width()).max().unwrap_or(1), frames[0].height());
+    let (cw, ch) = (sw + 2 * margin, sh + 2 * margin);
+    // Keep the whole character inside the frame.
+    let x = (edit.avatar.x * ow as f64 - cw as f64 / 2.0).round().clamp(0.0, (ow as f64 - cw as f64).max(0.0)) as i64;
+    let y = (edit.avatar.y * oh as f64 - ch as f64 / 2.0).round().clamp(0.0, (oh as f64 - ch as f64).max(0.0)) as i64;
+    let seed = edit.clip_id as u64 * 7919 + (edit.start * 1000.0) as u64;
+    let poses = avatar::animate(&env, edit.start, edit.end, FPS, &s.avatar, bounce, seed);
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    tokio::task::spawn_blocking(move || {
+        let mut buf = Vec::new();
+        for p in poses {
+            if full_frame {
+                let mut small = Vec::new();
+                avatar::paint(&frames, p, cw, ch, margin, &mut small);
+                let sprite = image::RgbaImage::from_raw(cw, ch, small).expect("canvas size");
+                let mut canvas = image::RgbaImage::new(ow, oh);
+                image::imageops::overlay(&mut canvas, &sprite, x, y);
+                buf = canvas.into_raw();
+            } else {
+                avatar::paint(&frames, p, cw, ch, margin, &mut buf);
+            }
+            if tx.blocking_send(std::mem::take(&mut buf)).is_err() {
+                return; // ffmpeg stopped
+            }
+        }
+    });
+    if full_frame {
+        Ok(AvatarFeed { w: ow, h: oh, x: 0, y: 0, rx })
+    } else {
+        Ok(AvatarFeed { w: cw, h: ch, x, y, rx })
+    }
+}
+
+/// What to burn into the video.
+#[derive(Debug, Clone, Copy)]
+pub struct Burn {
+    pub captions: bool,
+    pub avatar: bool,
+}
+
+/// Render a clip to `out` (MP4). Captions/avatar follow the edit unless `burn` turns them off.
+#[allow(clippy::too_many_arguments)]
+pub async fn render(
+    job: &Job,
+    edit: &ClipEdit,
+    transcript: Option<&Transcript>,
+    s: &Settings,
+    q: Quality,
+    burn: Burn,
+    out: &Path,
+    cancel: &Cancel,
+    on: Progress<'_>,
+) -> Result<()> {
+    let video = job.video_path()?;
+    let src = probe_size(&video, cancel).await?;
+    let (ow, oh, geo) = geometry(src, &edit.aspect, edit.crop_x, q);
+    let dur = (edit.end - edit.start).max(0.1);
+    let clip_dir = ClipEdit::dir(job, edit.clip_id);
+    std::fs::create_dir_all(&clip_dir)?;
+    if let Some(dir) = out.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+
+    let words = edit.words(transcript);
+    let use_caps = burn.captions && edit.captions && !words.is_empty();
+    if use_caps {
+        captions::ensure_fonts()?;
+        std::fs::write(clip_dir.join("captions.ass"), captions::build_ass(&words, &edit.caption, ow, oh))?;
+    }
+    let feed = if burn.avatar && edit.avatar.enabled {
+        audio::ensure_audio(job, cancel, on).await?;
+        Some(avatar_feed(job, edit, s, ow, oh, false)?)
+    } else {
+        None
+    };
+
+    // Filter graph. Paths are relative to the job folder (cwd), avoiding filter-escaping of drive colons.
+    let mut graph = format!("[0:v]fps={FPS},{geo},setsar=1[v0]");
+    let mut last = "v0".to_string();
+    if let Some(f) = &feed {
+        graph += &format!(";[{last}][1:v]overlay={}:{}:eof_action=pass:format=auto[v1]", f.x, f.y);
+        last = "v1".into();
+    }
+    if use_caps {
+        graph += &format!(";[{last}]subtitles=filename=clips/{}/captions.ass:fontsdir=../../fonts[v2]", edit.clip_id);
+        last = "v2".into();
+    }
+
+    let mut args: Vec<String> = vec!["-ss".into(), format!("{:.3}", edit.start), "-t".into(), format!("{dur:.3}"), "-i".into(), video.to_string_lossy().into()];
+    if let Some(f) = &feed {
+        args.extend(["-f", "rawvideo", "-pix_fmt", "rgba", "-s"].map(String::from));
+        args.push(format!("{}x{}", f.w, f.h));
+        args.extend(["-r".into(), FPS.to_string(), "-i".into(), "pipe:0".into()]);
+    }
+    args.extend(["-filter_complex".into(), graph, "-map".into(), format!("[{last}]"), "-map".into(), "0:a?".into()]);
+    args.extend(video_codec_args(q, cancel).await.into_iter().map(String::from));
+    args.extend(["-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", "-t"].map(String::from));
+    args.push(format!("{dur:.3}"));
+    args.push(out.to_string_lossy().into());
+
+    let label = if q == Quality::Proxy { "Rendering preview" } else { "Rendering" };
+    tools::ffmpeg_in(&args, Some(&job.dir()), feed.map(|f| f.rx), dur, label, cancel, on).await
+}
+
+/// Transparent avatar-only overlay video (QuickTime Animation .mov, full output frame) for NLE timelines.
+pub async fn render_avatar_overlay(job: &Job, edit: &ClipEdit, s: &Settings, out: &Path, cancel: &Cancel, on: Progress<'_>) -> Result<()> {
+    audio::ensure_audio(job, cancel, on).await?;
+    let src = probe_size(&job.video_path()?, cancel).await?;
+    let (ow, oh, _) = geometry(src, &edit.aspect, edit.crop_x, Quality::Full);
+    let feed = avatar_feed(job, edit, s, ow, oh, true)?;
+    let dur = (edit.end - edit.start).max(0.1);
+    let args: Vec<String> = vec![
+        "-f".into(), "rawvideo".into(), "-pix_fmt".into(), "rgba".into(), "-s".into(), format!("{ow}x{oh}"),
+        "-r".into(), FPS.to_string(), "-i".into(), "pipe:0".into(),
+        "-c:v".into(), "qtrle".into(), "-pix_fmt".into(), "argb".into(), out.to_string_lossy().into(),
+    ];
+    tools::ffmpeg_in(&args, None, Some(feed.rx), dur, "Rendering avatar overlay", cancel, on).await
+}
+
+/// Render a few seconds of captions over a plain background to a PNG — used to verify fonts/RTL.
+pub async fn caption_sample(words: &[Word], style: &CaptionStyle, out_png: &Path, cancel: &Cancel) -> Result<()> {
+    let fonts = captions::ensure_fonts()?;
+    let dir = fonts.parent().context("fonts dir")?.join("tmp");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("sample.ass"), captions::build_ass(words, style, 1080, 1920))?;
+    let t = words.first().map_or(0.0, |w| (w.start + w.end) / 2.0);
+    let args: Vec<String> = vec![
+        "-f".into(), "lavfi".into(), "-i".into(), "color=c=0x303040:s=1080x1920:d=5".into(),
+        "-vf".into(), "subtitles=filename=sample.ass:fontsdir=../fonts".into(),
+        "-ss".into(), format!("{t:.2}"), "-frames:v".into(), "1".into(), out_png.to_string_lossy().into(),
+    ];
+    tools::ffmpeg_in(&args, Some(&dir), None, 0.0, "Rendering caption sample", cancel, &|_, _| {}).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geometry_crops_and_scales() {
+        let (w, h, f) = geometry((1920, 1080), "9:16", 0.5, Quality::Full);
+        assert_eq!((w, h), (1080, 1920));
+        assert_eq!(f, "crop=608:1080:656:0,scale=1080:1920");
+        let (_, _, f) = geometry((1920, 1080), "9:16", 0.0, Quality::Full);
+        assert!(f.starts_with("crop=608:1080:0:0"));
+        let (w, h, _) = geometry((1280, 720), "16:9", 0.5, Quality::Proxy);
+        assert_eq!((w, h), (960, 540));
+    }
+
+    #[test]
+    fn overrides_apply_by_word_start() {
+        let t = Transcript {
+            model: "x".into(),
+            language: "en".into(),
+            segments: crate::transcribe::sentences(vec![
+                Word { start: 9.0, end: 9.5, text: "before".into() },
+                Word { start: 10.2, end: 10.6, text: "teh".into() },
+                Word { start: 10.6, end: 11.0, text: "um".into() },
+                Word { start: 11.0, end: 11.4, text: "cat".into() },
+            ]),
+        };
+        let mut e = ClipEdit {
+            job_id: "j".into(),
+            clip_id: 0,
+            start: 10.0,
+            end: 20.0,
+            aspect: "9:16".into(),
+            crop_x: 0.5,
+            captions: true,
+            text_overrides: BTreeMap::new(),
+            caption: CaptionStyle::default(),
+            avatar: AvatarPlacement { enabled: true, pack: "default".into(), x: 0.5, y: 0.5, scale: 0.3 },
+        };
+        e.text_overrides.insert("10200".into(), "the".into());
+        e.text_overrides.insert("10600".into(), "".into());
+        let w = e.words(Some(&t));
+        assert_eq!(w.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["the", "cat"]);
+        assert!((w[0].start - 0.2).abs() < 1e-9);
+    }
+}

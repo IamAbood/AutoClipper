@@ -2,7 +2,8 @@
 
 use anyhow::{bail, Result};
 use clipper_core::job::Job;
-use clipper_core::{job, models, tools, transcribe, Cancel};
+use clipper_core::settings::Settings;
+use clipper_core::{analyze, job, models, render, tools, transcribe, Cancel};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -12,6 +13,9 @@ const USAGE: &str = "usage:
   clipper download <url>                          download video + chat + heatmap into a new job
   clipper jobs                                    list jobs
   clipper transcribe <job> [--model M] [--lang auto|en|ar]
+  clipper analyze <job> [--count N]               score moments -> candidates.json
+  clipper render <job> <clip> [--aspect 9:16|16:9] [--quality proxy|full]
+  clipper caption-test <out.png>                  render an Arabic+Latin caption sample
 
 Data folder: %CLIPPER_HOME% if set, else %APPDATA%\\Clipper";
 
@@ -101,8 +105,9 @@ async fn run(cancel: &Cancel) -> Result<()> {
         }
         ["transcribe", id] => {
             let j = Job::load(id)?;
-            let model = a.flag("model").unwrap_or(models::DEFAULT_MODEL);
-            let lang = a.flag("lang").unwrap_or("auto");
+            let s = Settings::load();
+            let model = a.flag("model").unwrap_or(&s.whisper_model);
+            let lang = a.flag("lang").unwrap_or(&s.language);
             tools::ensure_tools(cancel, &progress).await?;
             let t = transcribe::transcribe(&j, model, lang, cancel, &progress).await?;
             let words = t.words().count();
@@ -110,6 +115,58 @@ async fn run(cancel: &Cancel) -> Result<()> {
             for s in t.segments.iter().take(5) {
                 println!("  [{:7.2}-{:7.2}] {}", s.start, s.end, s.text);
             }
+        }
+        ["analyze", id] => {
+            let j = Job::load(id)?;
+            let s = Settings::load();
+            let count = a.flag("count").map_or(Ok(s.clip_count), str::parse)?;
+            tools::ensure_tools(cancel, &progress).await?;
+            let c = analyze::analyze(&j, &s, count, cancel, &progress).await?;
+            println!("\rsignals: {}   baseline {:.2}", c.signals_used.join(", "), c.baseline);
+            for (name, why) in &c.missing {
+                println!("  skipped {name}: {why}");
+            }
+            for k in &c.candidates {
+                let cl = &k.clip;
+                println!(
+                    "\n#{}  {:.1}s-{:.1}s  ({:.1}s)  peak @{}s  score {:.2}",
+                    k.id, cl.start, cl.end, cl.end - cl.start, cl.peak, k.score
+                );
+                for p in &k.breakdown {
+                    println!("    {:<12} w={:.1}  peak z={:+.2}  mean z={:+.2}  -> {:.2}", p.name, p.weight, p.at_peak, p.mean, p.contribution);
+                }
+                println!("    start: {}\n    end:   {}", cl.start_reason, cl.end_reason);
+                if !k.text.is_empty() {
+                    println!("    \"{}\"", k.text.chars().take(120).collect::<String>());
+                }
+            }
+            println!("\n-> {}", j.dir().join("candidates.json").display());
+        }
+        ["render", id, clip] => {
+            let j = Job::load(id)?;
+            let s = Settings::load();
+            tools::ensure_tools(cancel, &progress).await?;
+            let mut edit = render::ClipEdit::load_or_create(&j, clip.parse()?, &s)?;
+            if let Some(aspect) = a.flag("aspect") {
+                edit.aspect = aspect.into();
+            }
+            edit.save(&j)?;
+            let proxy = a.flag("quality") == Some("proxy");
+            let q = if proxy { render::Quality::Proxy } else { render::Quality::Full };
+            let out = render::ClipEdit::dir(&j, edit.clip_id).join(if proxy { "preview.mp4" } else { "render.mp4" });
+            let t = transcribe::Transcript::load(&j).ok();
+            let burn = render::Burn { captions: true, avatar: true };
+            render::render(&j, &edit, t.as_ref(), &s, q, burn, &out, cancel, &progress).await?;
+            println!("\n-> {}", out.display());
+        }
+        ["caption-test", out] => {
+            tools::ensure_tools(cancel, &progress).await?;
+            let w = |a: f64, b: f64, t: &str| transcribe::Word { start: a, end: b, text: t.into() };
+            let words = [w(0.0, 0.6, "والله"), w(0.6, 1.2, "هذا"), w(1.2, 1.8, "مستحيل"), w(1.8, 2.4, "bro!")];
+            let mut style = Settings::load().caption;
+            style.words_per_line = 4;
+            render::caption_sample(&words, &style, std::path::Path::new(out), cancel).await?;
+            println!("-> {out}");
         }
         _ => bail!("{USAGE}"),
     }

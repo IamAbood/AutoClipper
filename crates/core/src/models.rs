@@ -16,6 +16,19 @@ pub const MODELS: &[(&str, u64, &str)] = &[
     ("tiny", 77_691_713, "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21"),
 ];
 
+/// Silero voice-activity model used by whisper.cpp to skip music/silence (stops hallucinated text).
+pub const VAD_FILE: &str = "ggml-silero-v6.2.0.bin";
+const VAD_SHA: &str = "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987";
+
+pub async fn ensure_vad(cancel: &Cancel, on: Progress<'_>) -> Result<PathBuf> {
+    let path = paths::models_dir().join(VAD_FILE);
+    if !path.is_file() {
+        let url = format!("https://huggingface.co/ggml-org/whisper-vad/resolve/main/{VAD_FILE}");
+        fetch::download_verified(&url, &path, VAD_SHA, "Downloading VAD model", cancel, on).await?;
+    }
+    Ok(path)
+}
+
 pub fn model_path(name: &str) -> PathBuf {
     paths::models_dir().join(format!("ggml-{name}.bin"))
 }

@@ -55,9 +55,10 @@ pub async fn transcribe(job: &Job, model: &str, language: &str, cancel: &Cancel,
         }
     }
     models::ensure_model(model, cancel, on).await?;
+    models::ensure_vad(cancel, on).await?;
     let wav = audio::ensure_audio(job, cancel, on).await?;
     let total = audio::wav_duration(&wav)?;
-    let chunk_dir_rel = format!("transcribe-{model}-{language}");
+    let chunk_dir_rel = format!("transcribe-vad-{model}-{language}");
     std::fs::create_dir_all(job.dir().join(&chunk_dir_rel))?;
 
     let n = (total / CHUNK_SECS).ceil().max(1.0) as usize;
@@ -102,13 +103,14 @@ async fn run_chunk(
 ) -> Result<()> {
     // whisper-cli takes ANSI argv on Windows, so pass only ASCII paths relative to the job folder.
     let model_rel = format!("..\\..\\models\\ggml-{model}.bin");
+    let vad_rel = format!("..\\..\\models\\{}", models::VAD_FILE);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
     let part = format!("{rel}.part");
     let mut args: Vec<String> = [
         "-m", &model_rel, "-f", "audio.wav", "-l", language, "-t", &threads.to_string(),
         "-ot", &((i as f64 * CHUNK_SECS * 1000.0) as u64).to_string(),
         "-d", &((CHUNK_SECS * 1000.0) as u64).to_string(),
-        "-ml", "1", "-sow", "-sns", "-oj", "-of", &part, "-pp", "-np",
+        "-ml", "1", "-sow", "-sns", "-oj", "-of", &part, "-pp", "-np", "--vad", "-vm", &vad_rel,
     ]
     .map(String::from)
     .into();
@@ -141,11 +143,9 @@ fn parse_words(v: &Value) -> Vec<Word> {
             if text.is_empty() || is_tag {
                 return None;
             }
-            Some(Word {
-                start: s["offsets"]["from"].as_f64()? / 1000.0,
-                end: s["offsets"]["to"].as_f64()? / 1000.0,
-                text,
-            })
+            let (start, end) = (s["offsets"]["from"].as_f64()? / 1000.0, s["offsets"]["to"].as_f64()? / 1000.0);
+            // No real word lasts 4 s; those are decoding artefacts over music/noise.
+            (end - start <= 4.0).then_some(Word { start, end, text })
         })
         .collect()
 }
